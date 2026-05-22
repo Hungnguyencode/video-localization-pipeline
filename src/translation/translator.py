@@ -13,11 +13,9 @@ from dotenv import load_dotenv
 from src.translation.vi_postprocess import VietnamesePostProcessor, build_vi_postprocessor
 PROMPT_VERSION = "prompt_v3_news_tts"
 
-
 class BaseTranslator:
     def translate_segments(self, segments: List[Dict]) -> List[Dict]:
         raise NotImplementedError
-
 
 class IdentityTranslator(BaseTranslator):
     def __init__(self, postprocessor: VietnamesePostProcessor | None = None):
@@ -33,7 +31,6 @@ class IdentityTranslator(BaseTranslator):
         if self.postprocessor:
             output = self.postprocessor.postprocess_segments(output)
         return output
-
 
 class GoogleFreeTranslator(BaseTranslator):
     def __init__(
@@ -78,7 +75,6 @@ class GoogleFreeTranslator(BaseTranslator):
             output = self.postprocessor.postprocess_segments(output)
         return output
 
-
 class LocalHFTranslator(BaseTranslator):
     def __init__(self, model_name: str = "Helsinki-NLP/opus-mt-en-vi", postprocessor: VietnamesePostProcessor | None = None):
         from transformers import MarianMTModel, MarianTokenizer
@@ -110,7 +106,6 @@ class LocalHFTranslator(BaseTranslator):
             output = self.postprocessor.postprocess_segments(output)
         return output
 
-
 class GeminiTranslator(BaseTranslator):
     """
     Gemini translator dạng batch để thay google_free.
@@ -124,11 +119,11 @@ class GeminiTranslator(BaseTranslator):
         model_name: str = "gemini-2.5-flash",
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
-        batch_size: int = 12,
+        batch_size: int = 18,
         max_batch_chars: int = 6000,
-        request_sleep_seconds: float = 0.15,
-        max_retries: int = 4,
-        retry_base_seconds: float = 2.0,
+        request_sleep_seconds: float = 13.0,
+        max_retries: int = 6,
+        retry_base_seconds: float = 13.0,
         cache_enabled: bool = True,
         cache_path: str = "data/cache/gemini_translation_cache_v2.json",
         fallback_provider: str = "google_free",
@@ -330,7 +325,7 @@ class GeminiTranslator(BaseTranslator):
             "- Giữ nguyên số thứ tự id.\n"
             "- Trả về DUY NHẤT JSON array, mỗi phần tử có dạng {\"id\": 1, \"vi_text\": \"...\"}.\n"
             "- Dịch tự nhiên như lời nói, ngắn gọn để dễ lồng tiếng.\n"
-            "- Nếu là bản tin/news, dùng giọng trang trọng, tự nhiên, không dùng 'anh/chị' trừ khi source thật sự là hội thoại trực tiếp.\n"
+            "- Nếu cần xưng hô với người xem, ưu tiên 'bạn'. Không dùng dạng gộp 'anh/chị'. Với news, dùng giọng trang trọng, tự nhiên.\n"
             "- Không đoán mò tên riêng. Nếu không chắc tên người/công ty, hãy giữ gần nguyên dạng tiếng Anh.\n"
             "- Tránh dịch quá dài; ưu tiên câu ngắn, dễ đọc, dễ lồng tiếng.\n"
             "- Không để câu kết thúc bằng dấu phẩy hoặc cụm từ cụt như 'của', 'vì', 'trong', 'và'.\n"
@@ -346,7 +341,64 @@ class GeminiTranslator(BaseTranslator):
             "]"
         )
 
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        """429/quota/resource_exhausted: phải chờ rồi retry, không fallback ngay."""
+        msg = str(exc or "").lower()
+        keywords = (
+            "quota",
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "429",
+        )
+        return any(key in msg for key in keywords)
+
+    @staticmethod
+    def _is_auth_error(exc: Exception) -> bool:
+        """Sai key / thiếu quyền: retry lâu không có ích, có thể fallback sau khi báo rõ lý do."""
+        msg = str(exc or "").lower()
+        keywords = (
+            "permission_denied",
+            "unauthenticated",
+            "invalid api key",
+            "api key not valid",
+            "invalid key",
+            "apikey",
+            "401",
+            "403",
+        )
+        return any(key in msg for key in keywords)
+
+    def _fallback_provider_name(self) -> str:
+        return str(self.fallback_provider or "").strip().lower()
+
+    def _build_runtime_fallback_translator(self) -> BaseTranslator | None:
+        """
+        Fallback nội bộ cho Gemini. Không gắn postprocessor ở đây để tránh
+        post-process 2 lần; cuối translate_segments sẽ postprocess toàn bộ output.
+        """
+        provider = self._fallback_provider_name()
+        if provider in ("", "none", "off", "disabled", "false", "no"):
+            return None
+
+        if provider == "google_free":
+            return GoogleFreeTranslator(
+                source_language=self.source_language,
+                target_language=self.target_language,
+                sleep_seconds=0.15,
+                postprocessor=None,
+            )
+
+        if provider == "identity":
+            return IdentityTranslator(postprocessor=None)
+
+        raise ValueError(f"Unsupported Gemini fallback_provider: {self.fallback_provider}")
+
     def _call_gemini(self, prompt: str) -> str:
+        last_exc: Exception | None = None
+
         for attempt in range(1, self.max_retries + 1):
             try:
                 if self._client_kind == "google-generativeai":
@@ -365,10 +417,21 @@ class GeminiTranslator(BaseTranslator):
                 )
                 return (getattr(response, "text", "") or "").strip()
             except Exception as exc:
-                wait = self.retry_base_seconds * attempt
+                last_exc = exc
                 print(f"[TRANSLATE][Gemini] attempt {attempt}/{self.max_retries} failed: {exc}")
-                time.sleep(wait)
-        raise RuntimeError("Gemini translation failed after retries.")
+
+                # Sai key/thiếu quyền thì dừng sớm để translate_segments chuyển fallback có kiểm soát.
+                if self._is_auth_error(exc):
+                    raise RuntimeError(f"Gemini auth error: {exc}") from exc
+
+                if attempt < self.max_retries:
+                    wait = self.retry_base_seconds * attempt
+                    if self._is_rate_limit_error(exc):
+                        wait = max(wait, self.retry_base_seconds * attempt)
+                    print(f"[TRANSLATE][Gemini] sleep {wait:.1f}s before retry...")
+                    time.sleep(wait)
+
+        raise RuntimeError(f"Gemini translation failed after retries. Last error: {last_exc}")
 
     @staticmethod
     def _extract_json_array(text: str) -> List[Dict]:
@@ -409,6 +472,54 @@ class GeminiTranslator(BaseTranslator):
 
         return batches
 
+    def _translate_pairs_with_fallback(
+        self,
+        output: List[Dict],
+        pairs: List[tuple[int, Dict]],
+        reason: str,
+    ) -> bool:
+        if not pairs:
+            return False
+
+        fallback = self._build_runtime_fallback_translator()
+        if fallback is None:
+            raise RuntimeError(
+                "Gemini failed but no fallback_provider is configured. "
+                f"Original error: {reason}"
+            )
+
+        provider = self._fallback_provider_name()
+        print(
+            f"[TRANSLATE][Gemini] fallback -> {provider} "
+            f"| remaining_segments={len(pairs)} | reason={reason}"
+        )
+
+        fallback_input: List[Dict] = []
+        for _, item in pairs:
+            clean_item = dict(item)
+            # Fallback google_free không cần context prompt; giữ text/source_text là đủ.
+            clean_item.pop("context_before", None)
+            clean_item.pop("context_after", None)
+            fallback_input.append(clean_item)
+
+        fallback_output = fallback.translate_segments(fallback_input)
+
+        for (global_idx, original_item), translated_item in zip(pairs, fallback_output):
+            source_text = original_item.get("source_text") or self._get_segment_source_text(original_item)
+            vi_text = (
+                translated_item.get("vi_text")
+                or translated_item.get("text")
+                or translated_item.get("source_text")
+                or source_text
+            )
+
+            output[global_idx]["vi_text"] = str(vi_text).strip()
+            output[global_idx]["translation_provider"] = f"{provider}_fallback"
+            output[global_idx]["translation_fallback_from"] = "gemini"
+            output[global_idx]["translation_fallback_reason"] = reason[:500]
+
+        return True
+
     def translate_segments(self, segments: List[Dict]) -> List[Dict]:
         # Level 2: gắn context trước/sau vào từng segment
         output: List[Dict] = self._attach_context_to_segments(segments)
@@ -425,11 +536,13 @@ class GeminiTranslator(BaseTranslator):
 
             if self.cache_enabled and key in self.cache:
                 item["vi_text"] = self.cache[key]
+                item["translation_provider"] = "gemini_cache"
             else:
                 to_translate.append((idx, item))
 
         batches = self._batch_segments([item for _, item in to_translate])
         cursor = 0
+        fallback_used = False
 
         for batch_no, batch in enumerate(batches, start=1):
             print(
@@ -438,10 +551,18 @@ class GeminiTranslator(BaseTranslator):
                 f"| context_enabled={self.context_enabled}"
             )
 
-            prompt = self._make_prompt(batch)
-            raw = self._call_gemini(prompt)
-            parsed = self._extract_json_array(raw)
-            by_id = {int(x.get("id")): (x.get("vi_text") or "").strip() for x in parsed}
+            try:
+                prompt = self._make_prompt(batch)
+                raw = self._call_gemini(prompt)
+                parsed = self._extract_json_array(raw)
+                by_id = {int(x.get("id")): (x.get("vi_text") or "").strip() for x in parsed}
+            except Exception as exc:
+                # Chỉ fallback sau khi _call_gemini đã retry xong hoặc gặp lỗi auth/JSON/model.
+                # Không fallback ngay ở request 429 đầu tiên để tránh đốt google_free trong batch.
+                remaining_pairs = to_translate[cursor:]
+                fallback_used = self._translate_pairs_with_fallback(output, remaining_pairs, str(exc))
+                cursor = len(to_translate)
+                break
 
             for local_id, item in enumerate(batch, start=1):
                 global_idx = to_translate[cursor][0]
@@ -453,6 +574,7 @@ class GeminiTranslator(BaseTranslator):
                 vi_text = by_id.get(local_id) or source_text
 
                 output[global_idx]["vi_text"] = vi_text
+                output[global_idx]["translation_provider"] = "gemini"
 
                 cache_key = self._cache_key(source_text, context_before, context_after)
                 self.cache[cache_key] = vi_text
@@ -464,6 +586,11 @@ class GeminiTranslator(BaseTranslator):
             if self.request_sleep_seconds > 0:
                 time.sleep(self.request_sleep_seconds)
 
+        # Nếu có fallback, không lưu bản google_free vào cache Gemini để tránh lần sau
+        # tưởng đó là bản Gemini/context-aware. Cache chỉ lưu các batch Gemini chạy thành công.
+        if not fallback_used:
+            self._save_cache()
+
         # Không cần lưu context_before/context_after ra transcript cuối nếu không muốn
         for item in output:
             item.pop("context_before", None)
@@ -474,10 +601,8 @@ class GeminiTranslator(BaseTranslator):
 
         return output
 
-
-def build_translator(config: Dict) -> BaseTranslator:
-    provider = config.get("provider", "identity")
-    postprocessor = build_vi_postprocessor(config)
+def _build_non_gemini_translator(provider: str, config: Dict, postprocessor) -> BaseTranslator:
+    provider = str(provider or "identity").strip().lower()
 
     if provider == "identity":
         return IdentityTranslator(postprocessor=postprocessor)
@@ -496,22 +621,33 @@ def build_translator(config: Dict) -> BaseTranslator:
             postprocessor=postprocessor,
         )
 
-    if provider == "gemini":
-        gemini_cfg = config.get("gemini", {}) or {}
+    raise ValueError(f"Unsupported fallback translation provider: {provider}")
+
+def build_translator(config: Dict) -> BaseTranslator:
+    provider = str(config.get("provider", "identity") or "identity").strip().lower()
+    postprocessor = build_vi_postprocessor(config)
+
+    if provider != "gemini":
+        return _build_non_gemini_translator(provider, config, postprocessor)
+
+    gemini_cfg = config.get("gemini", {}) or {}
+    fallback_provider = str(gemini_cfg.get("fallback_provider", "google_free") or "").strip().lower()
+
+    try:
         return GeminiTranslator(
             api_key=gemini_cfg.get("api_key"),
             api_key_env=gemini_cfg.get("api_key_env", "GEMINI_API_KEY"),
             model_name=gemini_cfg.get("model_name", "gemini-2.5-flash"),
             temperature=gemini_cfg.get("temperature", 0.2),
             max_output_tokens=gemini_cfg.get("max_output_tokens", 8192),
-            batch_size=gemini_cfg.get("batch_size", 12),
+            batch_size=gemini_cfg.get("batch_size", 18),
             max_batch_chars=gemini_cfg.get("max_batch_chars", 6000),
-            request_sleep_seconds=gemini_cfg.get("request_sleep_seconds", 0.15),
-            max_retries=gemini_cfg.get("max_retries", 4),
-            retry_base_seconds=gemini_cfg.get("retry_base_seconds", 2.0),
+            request_sleep_seconds=gemini_cfg.get("request_sleep_seconds", 13.0),
+            max_retries=gemini_cfg.get("max_retries", 6),
+            retry_base_seconds=gemini_cfg.get("retry_base_seconds", 13.0),
             cache_enabled=gemini_cfg.get("cache_enabled", True),
             cache_path=gemini_cfg.get("cache_path", "data/cache/gemini_translation_cache_v2.json"),
-            fallback_provider=gemini_cfg.get("fallback_provider", "google_free"),
+            fallback_provider=fallback_provider or "google_free",
             source_language=config.get("source_language", "en"),
             target_language=config.get("target_language", "vi"),
             content_domain=gemini_cfg.get("content_domain", "general"),
@@ -525,5 +661,14 @@ def build_translator(config: Dict) -> BaseTranslator:
 
             postprocessor=postprocessor,
         )
+    except Exception as exc:
+        # Trường hợp chưa set GEMINI_API_KEY / key sai ngay lúc khởi tạo pipeline.
+        # Khi đó single video và batch vẫn có thể chạy bằng google_free.
+        if fallback_provider in ("", "none", "off", "disabled", "false", "no"):
+            raise
 
-    raise ValueError(f"Unsupported translation provider: {provider}")
+        print(
+            f"[TRANSLATE][Gemini] init failed, fallback -> {fallback_provider}. "
+            f"Reason: {exc}"
+        )
+        return _build_non_gemini_translator(fallback_provider, config, postprocessor)

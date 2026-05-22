@@ -17,7 +17,7 @@ from src.tts.edge_tts_engine import EdgeTTSEngine
 from src.utils.config import ensure_dir, load_config, resolve_path
 from src.utils.io import load_json, save_json
 from src.utils.media import get_video_duration_seconds
-from src.video_render.renderer import VideoRenderer
+from src.video_render.renderer import VideoRenderer, normalize_audio_mode
 
 class VideoLocalizationPipeline:
     def __init__(self, config_path: str = "configs/config.yaml"):
@@ -122,16 +122,21 @@ class VideoLocalizationPipeline:
         )
 
         translated_segments = self.translator.translate_segments(segments_for_translation)
+        translation_providers = sorted(
+            {str(seg.get("translation_provider", "unknown")) for seg in translated_segments}
+        )
+        translation_fallback_used = any("fallback" in provider for provider in translation_providers)
 
         # Hậu xử lý chất lượng câu tiếng Việt trước khi lưu bilingual/subtitle.
         # Sửa lỗi thuật ngữ/tên riêng thường gặp rồi mới vá segment quá ngắn/câu cụt.
         translated_segments = postprocess_vi_segments(translated_segments)
         translated_segments = repair_tiny_tts_segments(
             translated_segments,
-            min_duration_sec=0.65,
-            min_chars=5,
+            min_duration_sec=1.0,
+            min_chars=12,
             max_gap_sec=1.20,
             protect_voice_boundary=True,
+            merge_semantic_continuations=False,
         )
 
         bilingual_data = {
@@ -144,6 +149,8 @@ class VideoLocalizationPipeline:
             "target_language": "vi",
             "raw_segments_count": len(raw_segments),
             "merged_segments_count": len(segments_for_translation),
+            "translation_providers": translation_providers,
+            "translation_fallback_used": translation_fallback_used,
             "segments": translated_segments,
         }
         bilingual_path = self._path("transcripts_dir", f"{video_stem}_bilingual.json")
@@ -168,6 +175,8 @@ class VideoLocalizationPipeline:
             "raw_segments_count": len(raw_segments),
             "merged_segments_count": len(segments_for_translation),
             "segments_count": len(translated_segments),
+            "translation_providers": translation_providers,
+            "translation_fallback_used": translation_fallback_used,
         }
 
     def render_from_bilingual(
@@ -193,10 +202,11 @@ class VideoLocalizationPipeline:
         translated_segments = postprocess_vi_segments(translated_segments)
         translated_segments = repair_tiny_tts_segments(
             translated_segments,
-            min_duration_sec=0.65,
-            min_chars=5,
+            min_duration_sec=1.0,
+            min_chars=12,
             max_gap_sec=1.20,
             protect_voice_boundary=True,
+            merge_semantic_continuations=False,
         )
 
         # Cập nhật ngược lại vào bilingual_data để các bước sau/UI/report dùng cùng bản đã sửa.
@@ -204,7 +214,7 @@ class VideoLocalizationPipeline:
         save_json(bilingual_data, bilingual_path)
 
         render_cfg = self.config.get("render", {})
-        audio_mode = audio_mode or render_cfg.get("audio_mode", "replace")
+        audio_mode = normalize_audio_mode(audio_mode or render_cfg.get("audio_mode", "replace"))
         burn_subtitle = bool(burn_subtitle) if burn_subtitle is not None else bool(render_cfg.get("burn_subtitle", False))
         original_audio_volume_db = (
             float(original_audio_volume_db)
@@ -325,4 +335,3 @@ if __name__ == "__main__":
     print("=== Pipeline finished ===")
     for key, value in result.items():
         print(f"{key}: {value}")
-

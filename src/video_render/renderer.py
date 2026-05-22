@@ -9,6 +9,20 @@ from src.utils.config import ensure_dir
 from src.utils.media import check_ffmpeg, run_command
 
 
+def normalize_audio_mode(audio_mode: str | None) -> str:
+    raw = str(audio_mode or "replace").strip()
+    allowed = {"replace", "mix_low_original", "subtitle_only"}
+    if raw in allowed:
+        return raw
+    low = raw.lower().replace("-", "_").replace(" ", "_")
+    if "subtitle" in low or "phụ_đề" in low or "phu_de" in low:
+        return "subtitle_only"
+    if "mix" in low or "trộn" in low or "tron" in low or "giữ" in low or "giu" in low:
+        return "mix_low_original"
+    if "replace" in low or "thay" in low:
+        return "replace"
+    return "replace"
+
 class VideoRenderer:
     def __init__(
         self,
@@ -136,10 +150,7 @@ class VideoRenderer:
         if not input_video_path.exists():
             raise FileNotFoundError(f"Input video not found: {input_video_path}")
 
-        if audio_mode not in {"replace", "mix_low_original", "subtitle_only"}:
-            raise ValueError(
-                "Unsupported audio_mode. Use 'replace', 'mix_low_original', or 'subtitle_only'."
-            )
+        audio_mode = normalize_audio_mode(audio_mode)
 
         if burn_subtitle:
             if subtitle_path is None:

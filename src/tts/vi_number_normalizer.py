@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-
 _DIGITS = {
     0: "không",
     1: "một",
@@ -15,7 +14,6 @@ _DIGITS = {
     8: "tám",
     9: "chín",
 }
-
 
 def _read_under_1000(n: int, full: bool = False) -> str:
     if n < 0 or n > 999:
@@ -64,7 +62,6 @@ def _read_under_1000(n: int, full: bool = False) -> str:
 
     return " ".join(parts).strip()
 
-
 def number_to_vietnamese(n: int) -> str:
     if n == 0:
         return "không"
@@ -106,6 +103,32 @@ def number_to_vietnamese(n: int) -> str:
     return " ".join(parts).strip()
 
 
+def _digits_to_vietnamese_words(digits: str) -> str:
+    digit_words = {
+        "0": "không",
+        "1": "một",
+        "2": "hai",
+        "3": "ba",
+        "4": "bốn",
+        "5": "năm",
+        "6": "sáu",
+        "7": "bảy",
+        "8": "tám",
+        "9": "chín",
+    }
+    return " ".join(digit_words.get(ch, ch) for ch in str(digits))
+
+
+def _replace_decimal_percent(match: re.Match) -> str:
+    integer_part = int(match.group(1).replace(".", "").replace(",", ""))
+    decimal_part = match.group(2)
+    return f"{number_to_vietnamese(integer_part)} phẩy {_digits_to_vietnamese_words(decimal_part)} phần trăm"
+
+
+def _replace_integer_percent(match: re.Match) -> str:
+    value = int(match.group(1).replace(".", "").replace(",", ""))
+    return f"{number_to_vietnamese(value)} phần trăm"
+
 def _clean_number_token(token: str) -> int | None:
     token = token.strip()
 
@@ -124,7 +147,6 @@ def _clean_number_token(token: str) -> int | None:
 
     return None
 
-
 def normalize_vietnamese_numbers_for_tts(text: str) -> str:
     """
     Chuyển các số lớn trong câu tiếng Việt sang chữ để edge-tts đọc tự nhiên hơn.
@@ -135,6 +157,11 @@ def normalize_vietnamese_numbers_for_tts(text: str) -> str:
     """
 
     text = str(text or "")
+
+    # Edge TTS đôi khi đọc "1,5%" thành "một - năm phần trăm".
+    # Mở rộng riêng decimal-percent trước khi xử lý số nguyên/nghìn.
+    text = re.sub(r"(?<!\d)(\d{1,3})\s*[,.]\s*(\d{1,2})\s*%", _replace_decimal_percent, text)
+    text = re.sub(r"(?<!\d)(\d{1,3}(?:[,.]\d{3})*|\d{1,12})\s*%", _replace_integer_percent, text)
 
     # Xử lý số có dấu phân tách nghìn hoặc số lớn liền nhau.
     pattern = r"(?<!\w)(\d{1,3}(?:[,.]\d{3})+|\d{4,12})(?!\w)"

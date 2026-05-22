@@ -34,11 +34,11 @@ translation:
     model_name: "gemini-2.5-flash"
     temperature: 0.2
     max_output_tokens: 8192
-    batch_size: 12
+    batch_size: 18
     max_batch_chars: 6000
-    request_sleep_seconds: 0.15
-    max_retries: 4
-    retry_base_seconds: 2.0
+    request_sleep_seconds: 13.0
+    max_retries: 6
+    retry_base_seconds: 13.0
     cache_enabled: true
     cache_path: "data/cache/gemini_translation_cache_v2.json"
     fallback_provider: "google_free"

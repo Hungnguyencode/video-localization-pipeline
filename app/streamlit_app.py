@@ -140,18 +140,234 @@ def get_pipeline() -> VideoLocalizationPipeline:
     return VideoLocalizationPipeline()
 
 
+
+def _read_batch_preview_rows(item: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    rows = item.get("preview_rows") or []
+    if rows:
+        total = int(item.get("preview_total_segments") or len(rows))
+        return list(rows), total > len(rows)
+
+    preview_json_path = item.get("preview_json_path") or ""
+    if preview_json_path:
+        try:
+            p = Path(preview_json_path)
+            if p.exists():
+                payload = json.loads(p.read_text(encoding="utf-8"))
+                return list(payload.get("preview_rows") or []), bool(payload.get("is_truncated"))
+        except Exception:
+            return [], False
+    return [], False
+
+
+
+
+def _load_batch_preview_rows(preview_json_path: str) -> list[dict]:
+    """Compatibility helper for the batch preview UI.
+
+    Older UI code calls this by preview_json_path, while _read_batch_preview_rows
+    reads from a whole summary item. Keep this wrapper so Streamlit never crashes
+    with NameError when opening the Batch tab.
+    """
+    if not preview_json_path:
+        return []
+    try:
+        p = Path(str(preview_json_path))
+        if not p.exists():
+            return []
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        return list(payload.get("preview_rows") or [])
+    except Exception:
+        return []
+
+
+def normalize_audio_mode_value(value: Any) -> str:
+    raw = str(value or "replace").strip()
+    if raw in AUDIO_MODE_OPTIONS:
+        return AUDIO_MODE_OPTIONS[raw]
+    if raw in AUDIO_MODE_OPTIONS.values():
+        return raw
+    low = raw.lower().replace("-", "_").replace(" ", "_")
+    if "subtitle" in low or "phụ_đề" in low or "phu_de" in low:
+        return "subtitle_only"
+    if "mix" in low or "trộn" in low or "tron" in low or "giữ" in low or "giu" in low:
+        return "mix_low_original"
+    if "replace" in low or "thay" in low:
+        return "replace"
+    return "replace"
+
+
+def audio_mode_display_name(value: Any) -> str:
+    normalized = normalize_audio_mode_value(value)
+    for label, mode in AUDIO_MODE_OPTIONS.items():
+        if mode == normalized:
+            return label
+    return normalized
+
+def _batch_item_setting_key(run_id: str, item_index: int, name: str) -> str:
+    return f"batch_{run_id}_{item_index}_{name}"
+
+
+def _collect_batch_item_render_settings(run_id: str, item_index: int, *, default_tts_provider: str = "edge") -> dict:
+    return {
+        "default_voice_label": st.session_state.get(_batch_item_setting_key(run_id, item_index, "voice_a"), DEFAULT_VOICE_LABEL),
+        "speaker_b_voice_label": st.session_state.get(_batch_item_setting_key(run_id, item_index, "voice_b"), DEFAULT_VOICE_LABEL),
+        "speaker_mode": st.session_state.get(_batch_item_setting_key(run_id, item_index, "speaker_mode"), "single"),
+        "speaker_b_ranges": st.session_state.get(_batch_item_setting_key(run_id, item_index, "speaker_b_ranges"), ""),
+        "default_rate": RATE_OPTIONS.get(st.session_state.get(_batch_item_setting_key(run_id, item_index, "rate"), DEFAULT_RATE_LABEL), DEFAULT_RATE_VALUE),
+        "auto_split": bool(st.session_state.get(_batch_item_setting_key(run_id, item_index, "auto_split"), True)),
+        "auto_rate": bool(st.session_state.get(_batch_item_setting_key(run_id, item_index, "auto_rate"), True)),
+        "max_segment_duration_sec": float(st.session_state.get(_batch_item_setting_key(run_id, item_index, "max_sec"), 15.0)),
+        "max_segment_chars": int(st.session_state.get(_batch_item_setting_key(run_id, item_index, "max_chars"), 240)),
+        "use_subtitles": bool(st.session_state.get(_batch_item_setting_key(run_id, item_index, "subtitles"), True)),
+        "audio_mode": normalize_audio_mode_value(st.session_state.get(_batch_item_setting_key(run_id, item_index, "audio_mode"), "replace")),
+        "original_volume_db": float(st.session_state.get(_batch_item_setting_key(run_id, item_index, "original_volume"), -18.0)),
+        "tts_provider": st.session_state.get(_batch_item_setting_key(run_id, item_index, "tts_provider"), default_tts_provider),
+        "force_render": bool(st.session_state.get(_batch_item_setting_key(run_id, item_index, "force_render"), False)),
+        "force_prepare": False,
+    }
+
+
+def _render_batch_preview_panel(summary: dict) -> None:
+    """Show per-video preview + Phase 2.4/2.5 render/retry controls."""
+    if not summary:
+        return
+    items = summary.get("items") or []
+    if not items:
+        return
+
+    run_id = summary.get("run_id") or Path(str(summary.get("run_dir") or "batch")).name
+    default_provider = "fpt" if summary.get("mode") == "full_auto_fpt" else "edge"
+    prepared_items = [(idx, item) for idx, item in enumerate(items) if item.get("preview_json_path") or item.get("edited_bilingual_path")]
+    if not prepared_items:
+        return
+
+    st.markdown("### 👀 Batch Preview/Edit + Resume/Retry")
+    st.caption(
+        "Mỗi video có cấu hình riêng. Render/retry ở đây sẽ dùng cache transcript/dịch đã prepare, "
+        "không gọi Gemini lại; nếu final video đã có thì sẽ bỏ qua render trừ khi bật force render."
+    )
+
+    processor = BatchProcessor(PROJECT_ROOT, lambda: VideoLocalizationPipeline())
+    all_settings: dict[int, dict] = {}
+    voice_labels = list(VOICE_OPTIONS.keys()) or [DEFAULT_VOICE_LABEL]
+    speaker_b_default = voice_labels[1] if len(voice_labels) > 1 else voice_labels[0]
+
+    for item_index, item in prepared_items:
+        title = item.get("video_name") or Path(str(item.get("input_path") or "video")).name
+        status = item.get("status") or "unknown"
+        final_video = item.get("final_video_path")
+        expander_label = f"🎬 #{item_index + 1} — {title} | {status}"
+        if final_video:
+            expander_label += " | rendered"
+        with st.expander(expander_label, expanded=item_index == 0):
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Before", item.get("segment_count_before") or 0)
+            c2.metric("After", item.get("segment_count_after") or 0)
+            c3.metric("Auto split", item.get("auto_split_source_segments") or 0)
+            c4.metric("Preview rows", item.get("preview_total_segments") or 0)
+
+            settings_col1, settings_col2, settings_col3 = st.columns(3)
+            with settings_col1:
+                st.selectbox(
+                    "TTS provider",
+                    ["edge", "fpt"],
+                    index=0 if default_provider == "edge" else 1,
+                    key=_batch_item_setting_key(run_id, item_index, "tts_provider"),
+                )
+                st.selectbox(
+                    "Speaker mode",
+                    ["single", "two_simple", "keep_default"],
+                    format_func=lambda x: {
+                        "single": "1 giọng toàn video",
+                        "two_simple": "2 giọng A/B (chẵn-lẻ hoặc range B)",
+                        "keep_default": "Giữ voice có sẵn trong JSON",
+                    }.get(x, x),
+                    key=_batch_item_setting_key(run_id, item_index, "speaker_mode"),
+                )
+                st.text_input(
+                    "Đoạn Speaker B, ví dụ 2,4,8-10",
+                    key=_batch_item_setting_key(run_id, item_index, "speaker_b_ranges"),
+                )
+            with settings_col2:
+                st.selectbox(
+                    "Voice Speaker A",
+                    voice_labels,
+                    index=voice_labels.index(DEFAULT_VOICE_LABEL) if DEFAULT_VOICE_LABEL in voice_labels else 0,
+                    key=_batch_item_setting_key(run_id, item_index, "voice_a"),
+                )
+                st.selectbox(
+                    "Voice Speaker B",
+                    voice_labels,
+                    index=voice_labels.index(speaker_b_default) if speaker_b_default in voice_labels else 0,
+                    key=_batch_item_setting_key(run_id, item_index, "voice_b"),
+                )
+                st.selectbox("Tốc độ", list(RATE_OPTIONS.keys()), index=list(RATE_OPTIONS.keys()).index(DEFAULT_RATE_LABEL), key=_batch_item_setting_key(run_id, item_index, "rate"))
+            with settings_col3:
+                st.checkbox("Auto split segment dài", value=True, key=_batch_item_setting_key(run_id, item_index, "auto_split"))
+                st.checkbox("Auto fit timestamp/rate", value=True, key=_batch_item_setting_key(run_id, item_index, "auto_rate"))
+                st.number_input("Split nếu dài hơn giây", 4.0, 60.0, 15.0, 1.0, key=_batch_item_setting_key(run_id, item_index, "max_sec"))
+                st.number_input("Split nếu dài hơn ký tự", 60, 500, 240, 10, key=_batch_item_setting_key(run_id, item_index, "max_chars"))
+                st.checkbox("Use subtitles", value=True, key=_batch_item_setting_key(run_id, item_index, "subtitles"))
+                st.selectbox("Audio mode", list(AUDIO_MODE_OPTIONS.values()), format_func=audio_mode_display_name, key=_batch_item_setting_key(run_id, item_index, "audio_mode"))
+                st.number_input("Original volume dB", -40.0, 0.0, -18.0, 1.0, key=_batch_item_setting_key(run_id, item_index, "original_volume"))
+                st.checkbox("Force render lại video này", value=False, key=_batch_item_setting_key(run_id, item_index, "force_render"))
+
+            rows = _load_batch_preview_rows(item.get("preview_json_path"))
+            if rows:
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+            else:
+                st.info("Chưa đọc được preview rows cho video này.")
+
+            if final_video:
+                st.success("Đã có final video.")
+                st.code(final_video)
+                try:
+                    st.video(final_video)
+                except Exception:
+                    pass
+            if item.get("error"):
+                st.error(item.get("error"))
+
+            settings = _collect_batch_item_render_settings(run_id, item_index, default_tts_provider=default_provider)
+            all_settings[item_index] = settings
+            b1, b2 = st.columns([1, 3])
+            if b1.button("▶️ Render video này", key=_batch_item_setting_key(run_id, item_index, "render_btn")):
+                try:
+                    with st.spinner(f"Đang render #{item_index + 1}..."):
+                        result = processor.render_prepared_item(run_id, item_index, **settings)
+                    st.session_state["batch_latest_summary"] = processor.load_summary(run_id)
+                    st.success("Render/retry xong video này.")
+                    if result.get("final_video_path"):
+                        st.code(result["final_video_path"])
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Render lỗi: {exc}")
+
+    st.divider()
+    cc1, cc2 = st.columns([1, 3])
+    if cc1.button("🚀 Render tất cả video đã chuẩn bị", key=f"batch_render_all_{run_id}"):
+        try:
+            with st.spinner("Đang render tất cả video đã prepare..."):
+                results = processor.render_prepared_batch(run_id, item_settings=all_settings, default_settings={"tts_provider": default_provider})
+            st.session_state["batch_latest_summary"] = processor.load_summary(run_id)
+            ok = sum(1 for r in results if r.get("status") == "success")
+            fail = len(results) - ok
+            st.success(f"Render all xong: {ok} thành công, {fail} lỗi.")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Render all lỗi: {exc}")
+
 def run_batch_process_ui() -> None:
     st.markdown(
         """
         <div class="app-card batch-card">
           <div>
-            <h2>📦 Batch process nhẹ</h2>
+            <h2>📦 Batch process</h2>
             <p class="muted">
-              Chạy nhiều video tuần tự bằng cùng cấu hình glossary/TTS hiện tại.
-              Có thể batch từ file local, YouTube URL hoặc trộn cả hai.
+              Chạy nhiều video tuần tự theo flow tự động. Mặc định dùng Edge để tránh ngốn quota FPT.AI.
             </p>
           </div>
-          <div class="hint-box">Nên test 2 video ngắn trước để tránh tốn quota API.</div>
+          <div class="hint-box">Giai đoạn 1: batch tự auto split segment dài, auto fit tốc độ, rồi render.</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -205,6 +421,201 @@ def run_batch_process_ui() -> None:
                 key="batch_stop_on_error",
             )
 
+        c_resume1, c_resume2, c_resume3 = st.columns(3)
+        resume_cache = c_resume1.checkbox(
+            "Resume cache",
+            value=True,
+            help="Đã có transcript/dịch thì không gọi Gemini lại; đã có final video thì bỏ qua render.",
+            key="batch_resume_cache",
+        )
+        force_prepare = c_resume2.checkbox(
+            "Force prepare lại",
+            value=False,
+            help="Bật nếu muốn chạy lại transcript/dịch từ đầu.",
+            key="batch_force_prepare",
+        )
+        force_render = c_resume3.checkbox(
+            "Force render lại",
+            value=False,
+            help="Bật nếu muốn render lại dù final video đã tồn tại.",
+            key="batch_force_render",
+        )
+
+        batch_mode_label = st.radio(
+            "Chế độ batch",
+            [
+                "Prepare only — tạo transcript + dịch, không render",
+                "Prepare + Preview — auto split/fit, xem segment, không render",
+                "Full-auto Edge batch — auto split/fit + render Edge",
+                "Full-auto FPT batch — cảnh báo tốn quota FPT.AI",
+            ],
+            index=1,
+            key="batch_mode_label",
+        )
+        mode_map = {
+            "Prepare only — tạo transcript + dịch, không render": "prepare_only",
+            "Prepare + Preview — auto split/fit, xem segment, không render": "prepare_preview",
+            "Full-auto Edge batch — auto split/fit + render Edge": "full_auto_edge",
+            "Full-auto FPT batch — cảnh báo tốn quota FPT.AI": "full_auto_fpt",
+        }
+        batch_mode = mode_map[batch_mode_label]
+
+        if batch_mode == "prepare_only":
+            st.warning(
+                "Prepare only vẫn gọi ASR/Gemini để tạo transcript + dịch, nhưng không auto split/fit, "
+                "không gọi Edge/FPT và không render video."
+            )
+        elif batch_mode == "prepare_preview":
+            st.warning(
+                "Prepare + Preview vẫn gọi ASR/Gemini để có transcript + bản dịch. "
+                "Sau đó auto split/fit và show preview segment; không gọi Edge/FPT, không render video."
+            )
+        elif batch_mode == "full_auto_edge":
+            st.info(
+                "Full-auto Edge dùng Edge mặc định, không gọi FPT.AI. "
+                "Batch sẽ auto tách segment dài và tự tăng tốc độ các câu khó fit trước khi render."
+            )
+        else:
+            st.error(
+                "Full-auto FPT sẽ gọi FPT.AI cho toàn bộ segment nên rất dễ tốn quota. "
+                "Chỉ dùng khi bạn thật sự cần FPT.AI."
+            )
+
+        # =========================
+        # Batch TTS/voice config
+        # =========================
+        edge_voice_labels = [label for label in VOICE_OPTIONS.keys() if str(label).startswith("Edge")]
+        fpt_voice_labels = [label for label in VOICE_OPTIONS.keys() if str(label).startswith("FPT")]
+        if not edge_voice_labels:
+            edge_voice_labels = list(VOICE_OPTIONS.keys())
+        if not fpt_voice_labels:
+            fpt_voice_labels = list(VOICE_OPTIONS.keys())
+
+        def _voice_index(options: list[str], target: str) -> int:
+            try:
+                return options.index(target)
+            except ValueError:
+                return 0
+
+        if batch_mode == "full_auto_fpt":
+            voice_choices = fpt_voice_labels
+            default_a = "FPT - Nữ Bắc - Ban Mai" if "FPT - Nữ Bắc - Ban Mai" in voice_choices else voice_choices[0]
+            default_b = default_a
+        else:
+            voice_choices = edge_voice_labels
+            default_a = "Edge - Nữ Việt Nam - Hoài My" if "Edge - Nữ Việt Nam - Hoài My" in voice_choices else voice_choices[0]
+            default_b = "Edge - Nam Việt Nam - Nam Minh" if "Edge - Nam Việt Nam - Nam Minh" in voice_choices else voice_choices[0]
+
+        show_voice_config = batch_mode in {"full_auto_edge", "full_auto_fpt"}
+
+        if show_voice_config:
+            st.markdown("#### Cấu hình voice batch")
+            col_v1, col_v2 = st.columns(2)
+            with col_v1:
+                batch_default_voice_label = st.selectbox(
+                    "Voice mặc định batch / Speaker A",
+                    voice_choices,
+                    index=_voice_index(voice_choices, default_a),
+                    key=f"batch_default_voice_label_{batch_mode}",
+                )
+            with col_v2:
+                batch_speaker_b_voice_label = st.selectbox(
+                    "Voice Speaker B",
+                    voice_choices,
+                    index=_voice_index(voice_choices, default_b),
+                    key=f"batch_speaker_b_voice_label_{batch_mode}",
+                )
+
+            speaker_mode_label = st.radio(
+                "Speaker mode",
+                [
+                    "Một người nói — ép tất cả segment dùng Speaker A",
+                    "Hai người nói — rule đơn giản",
+                    "Giữ mặc định một giọng",
+                ],
+                index=0,
+                key="batch_speaker_mode_label",
+            )
+            speaker_mode_map = {
+                "Một người nói — ép tất cả segment dùng Speaker A": "single",
+                "Hai người nói — rule đơn giản": "two_simple",
+                "Giữ mặc định một giọng": "keep_default",
+            }
+            speaker_mode = speaker_mode_map[speaker_mode_label]
+
+            speaker_b_ranges = ""
+            if speaker_mode == "two_simple":
+                speaker_b_ranges = st.text_input(
+                    "Segment thuộc Speaker B, áp dụng cùng rule cho mọi video",
+                    placeholder="Ví dụ: 2,4,6-8. Để trống = segment chẵn dùng Speaker B, segment lẻ dùng Speaker A.",
+                    key="batch_speaker_b_ranges",
+                )
+                st.caption(
+                    "Giai đoạn 1 chưa có diarization thật. Rule này chỉ là cách bán tự động để batch có 2 giọng."
+                )
+
+            col_f1, col_f2, col_f3 = st.columns(3)
+            with col_f1:
+                batch_rate_label = st.selectbox(
+                    "Tốc độ mặc định batch",
+                    list(RATE_OPTIONS.keys()),
+                    index=list(RATE_OPTIONS.keys()).index("Nhanh hơn (+15%)") if "Nhanh hơn (+15%)" in RATE_OPTIONS else 0,
+                    key="batch_rate_label",
+                    disabled=(batch_mode == "full_auto_fpt"),
+                )
+            with col_f2:
+                batch_max_segment_duration = st.number_input(
+                    "Tách nếu segment dài hơn (giây)",
+                    min_value=6.0,
+                    max_value=30.0,
+                    value=15.0,
+                    step=1.0,
+                    key="batch_max_segment_duration",
+                )
+            with col_f3:
+                batch_max_segment_chars = st.number_input(
+                    "Tách nếu câu dài hơn (ký tự)",
+                    min_value=80,
+                    max_value=320,
+                    value=240,
+                    step=10,
+                    key="batch_max_segment_chars",
+                )
+
+            batch_auto_split = st.checkbox(
+                "Tự động tách segment dài trước khi render",
+                value=True,
+                key="batch_auto_split",
+                disabled=(batch_mode == "prepare_only"),
+            )
+            batch_auto_rate = st.checkbox(
+                "Tự động fit timestamp bằng tốc độ đọc theo từng segment",
+                value=True,
+                key="batch_auto_rate",
+                disabled=(batch_mode == "prepare_only"),
+            )
+        else:
+            # Prepare-only / Prepare+Preview không render ngay, nên không cần làm UI voice dàn trải.
+            # Vẫn giữ default nội bộ để prepare_preview có thể auto split/fit và mở phần
+            # Batch Preview/Edit + Resume/Retry ở dưới cho từng video.
+            batch_default_voice_label = default_a
+            batch_speaker_b_voice_label = default_b
+            speaker_mode = "single"
+            speaker_b_ranges = ""
+            batch_rate_label = "Nhanh hơn (+15%)" if "Nhanh hơn (+15%)" in RATE_OPTIONS else next(iter(RATE_OPTIONS.keys()))
+            batch_max_segment_duration = 15.0
+            batch_max_segment_chars = 240
+            batch_auto_split = batch_mode == "prepare_preview"
+            batch_auto_rate = batch_mode == "prepare_preview"
+
+        confirm_fpt = True
+        if batch_mode == "full_auto_fpt":
+            confirm_fpt = st.checkbox(
+                "Tôi hiểu chế độ này sẽ tốn FPT.AI quota và vẫn muốn chạy",
+                value=False,
+                key="batch_confirm_fpt",
+            )
+
         local_count = len(batch_uploads or [])
         youtube_urls = [line.strip() for line in youtube_urls_text.splitlines() if line.strip()]
         youtube_count = len(youtube_urls)
@@ -214,7 +625,10 @@ def run_batch_process_ui() -> None:
             f"Đã chọn: {local_count} video local · {youtube_count} YouTube URL · tổng {total_count} video."
         )
 
-        run_disabled = total_count == 0
+        run_disabled = total_count == 0 or (batch_mode == "full_auto_fpt" and not confirm_fpt)
+
+        if batch_mode == "full_auto_fpt" and not confirm_fpt:
+            st.caption("Bạn cần tick xác nhận trước khi chạy Full-auto FPT.")
 
         if st.button("🚀 Chạy batch", type="primary", disabled=run_disabled, key="run_batch_btn"):
             batch_input_dir = PROJECT_ROOT / "data" / "batch_inputs" / run_id
@@ -224,8 +638,8 @@ def run_batch_process_ui() -> None:
 
             # 1) Lưu các file local được upload vào data/batch_inputs/<run_id>/
             for uploaded in batch_uploads or []:
-                safe_name = Path(uploaded.name).name
-                dst = batch_input_dir / safe_name
+                safe_file_name = Path(uploaded.name).name
+                dst = batch_input_dir / safe_file_name
                 dst.write_bytes(uploaded.getbuffer())
                 video_paths.append(str(dst))
 
@@ -258,20 +672,56 @@ def run_batch_process_ui() -> None:
                 st.error("Không có video hợp lệ để chạy batch.")
                 st.stop()
 
-            with st.spinner(f"Đang chạy batch {len(video_paths)} video..."):
+            with st.spinner(f"Đang chạy batch {len(video_paths)} video ở mode {batch_mode}..."):
+                def make_batch_pipeline():
+                    pipeline = VideoLocalizationPipeline()
+                    apply_runtime_domain_to_pipeline(
+                        pipeline=pipeline,
+                        selected_domain=selected_domain,
+                        pronoun_style="auto",
+                    )
+                    apply_runtime_glossary_to_pipeline(
+                        pipeline=pipeline,
+                        glossary_files=selected_glossary_files,
+                        quick_replacement_text=quick_replacement_text,
+                    )
+                    return pipeline
+
                 processor = BatchProcessor(
                     project_root=PROJECT_ROOT,
-                    pipeline_factory=lambda: VideoLocalizationPipeline(),
+                    pipeline_factory=make_batch_pipeline,
                 )
                 summary = processor.run(
                     video_paths,
                     run_id=run_id,
                     stop_on_error=stop_on_error,
+                    mode=batch_mode,
+                    default_voice_label=batch_default_voice_label,
+                    speaker_b_voice_label=batch_speaker_b_voice_label,
+                    speaker_mode=speaker_mode,
+                    speaker_b_ranges=speaker_b_ranges,
+                    default_rate=RATE_OPTIONS.get(batch_rate_label, DEFAULT_RATE_VALUE),
+                    auto_split=bool(batch_auto_split),
+                    auto_rate=bool(batch_auto_rate),
+                    max_segment_duration_sec=float(batch_max_segment_duration),
+                    max_segment_chars=int(batch_max_segment_chars),
+                    use_subtitles=True,
+                    audio_mode="replace",
+                    original_volume_db=-18.0,
+                    resume=resume_cache,
+                    force_prepare=force_prepare,
+                    force_render=force_render,
                 )
 
+            st.session_state["batch_latest_summary"] = summary
             st.success(
-                f"Batch xong: {summary.get('success', 0)} thành công, {summary.get('failed', 0)} lỗi."
+                f"Batch xong ({summary.get('mode', batch_mode)}): "
+                f"{summary.get('success', 0)} thành công, {summary.get('failed', 0)} lỗi."
             )
+            if batch_mode == "prepare_preview":
+                st.info("Mode Prepare + Preview chỉ tạo JSON/CSV/bilingual để kiểm tra segment, chưa render video final.")
+            elif summary.get("success", 0) and not summary.get("final_video_count", 0):
+                st.warning("Batch báo thành công nhưng chưa tìm thấy file video final nào. Hãy mở summary/item report để xem render_result_keys và đường dẫn output.")
             st.code(str(summary.get("run_dir", "")))
 
             summary_json_raw = summary.get("summary_json_path")
@@ -298,7 +748,27 @@ def run_batch_process_ui() -> None:
                     )
 
             if summary.get("items"):
-                st.dataframe(summary["items"], use_container_width=True)
+                rows = []
+                for item in summary.get("items", []):
+                    rows.append(
+                        {
+                            "video": item.get("video_name"),
+                            "status": item.get("status"),
+                            "stage": item.get("stage"),
+                            "before": item.get("segment_count_before"),
+                            "after": item.get("segment_count_after"),
+                            "preview": item.get("preview_total_segments"),
+                            "split": item.get("auto_split_source_segments"),
+                            "tts": item.get("tts_provider"),
+                            "final_video": item.get("final_video_path"),
+                            "error": item.get("error"),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+
+    latest_summary = st.session_state.get("batch_latest_summary")
+    if latest_summary:
+        _render_batch_preview_panel(latest_summary)
 
 
 def canonical_rate_label(rate_label: str | None, rate_value: str | None = None) -> str:
@@ -728,82 +1198,53 @@ def split_text_suggestion(text: str) -> tuple[str, str]:
 
 def auto_split_long_segments_df(
     df: pd.DataFrame,
-    max_duration: float = 12.0,
-    max_chars: int = 220,
+    *,
+    max_duration: float = 15.0,
+    max_chars: int = 240,
 ) -> pd.DataFrame:
-    output_rows: list[dict[str, Any]] = []
+    """Auto-split long rows using the same engine as Batch preview/render."""
+    working = normalize_editor_dataframe(df)
+    records: list[dict[str, Any]] = []
+    for _, row in working.iterrows():
+        record = row.to_dict()
+        if "vi_text" not in record and "target_text" in record:
+            record["vi_text"] = record.get("target_text")
+        if "source_text" not in record and "source" in record:
+            record["source_text"] = record.get("source")
+        records.append(record)
 
-    for _, row in normalize_editor_dataframe(df).iterrows():
-        duration = _safe_float(row.get("duration"), 0.0)
-        vi_text = str(row.get("vi_text", "")).strip()
+    try:
+        from src.subtitle.segment_text_guard import auto_split_segments_for_tts, repair_tiny_tts_segments  # type: ignore
 
-        if duration <= max_duration and len(vi_text) <= max_chars:
-            output_rows.append(row.to_dict())
-            continue
+        split_records = auto_split_segments_for_tts(
+            records,
+            max_duration_sec=max_duration,
+            max_chars=max_chars,
+            max_passes=4,
+        )
+        # UI preview phải giống đúng danh sách segment sẽ render: render_from_bilingual
+        # cũng merge các mẩu quá ngắn, nên preview làm trước để không còn lệch 38 vs 37 file TTS.
+        split_records = repair_tiny_tts_segments(split_records, min_duration_sec=1.0, min_chars=12, max_gap_sec=1.20, protect_voice_boundary=True, merge_semantic_continuations=False)
+    except Exception:
+        # Very conservative fallback: keep the editor usable rather than crashing UI.
+        split_records = records
 
-        # Ước lượng số phần cần tách.
-        duration_parts = int(duration // max_duration) + (1 if duration % max_duration > 0 else 0)
-        char_parts = int(len(vi_text) // max_chars) + (1 if len(vi_text) % max_chars > 0 else 0)
-        target_parts = max(2, duration_parts, char_parts)
+    out_rows: list[dict[str, Any]] = []
+    for idx, seg in enumerate(split_records, start=1):
+        row = dict(seg)
+        start_val = _safe_float(row.get("start"), 0.0)
+        end_val = _safe_float(row.get("end"), start_val)
+        row["segment_id"] = idx
+        row["id"] = idx
+        row["start"] = round(start_val, 3)
+        row["end"] = round(end_val, 3)
+        row["duration"] = round(max(0.01, end_val - start_val), 3)
+        row["target_text"] = row.get("target_text") or row.get("vi_text") or row.get("text") or ""
+        row["source_text"] = row.get("source_text") or row.get("original_text") or row.get("en_text") or ""
+        row["risk"] = estimate_tts_risk(row.get("target_text", ""), row["duration"])[0]
+        out_rows.append(row)
 
-        target_len = max(45, int(len(vi_text) / target_parts) + 15)
-        parts = auto_split_text(vi_text, max_len=target_len)
-
-        # Nếu câu ít dấu câu quá, ép tách bằng split_text_suggestion.
-        while len(parts) < target_parts and any(len(p) > target_len for p in parts):
-            new_parts = []
-            changed = False
-            for p in parts:
-                if len(p) > target_len:
-                    p1, p2 = split_text_suggestion(p)
-                    if p1 and p2 and p1 != p2:
-                        new_parts.extend([p1, p2])
-                        changed = True
-                    else:
-                        new_parts.append(p)
-                else:
-                    new_parts.append(p)
-            parts = new_parts
-            if not changed:
-                break
-
-        if len(parts) <= 1:
-            output_rows.append(row.to_dict())
-            continue
-
-        start = _safe_float(row.get("start"), 0.0)
-        end = _safe_float(row.get("end"), start + duration)
-        total_chars = max(sum(len(p) for p in parts), 1)
-        cursor = start
-
-        for idx, part in enumerate(parts):
-            new_row = row.copy()
-            ratio = len(part) / total_chars
-
-            if idx == len(parts) - 1:
-                part_end = end
-            else:
-                part_end = cursor + duration * ratio
-
-            new_row["start"] = round(cursor, 2)
-            new_row["end"] = round(part_end, 2)
-            new_row["duration"] = round(part_end - cursor, 2)
-            new_row["vi_text"] = part.strip()
-            new_row["raw_vi_text"] = part.strip()
-
-            output_rows.append(new_row.to_dict())
-            cursor = part_end
-
-    # Sau khi tách dài, vá lại các mảnh quá ngắn/câu cụt kiểu "sân bay."
-    # Đây là phần giúp tránh lỗi 41 segment trên UI nhưng khi render còn 37 segment.
-    repaired_rows = repair_tiny_tts_segments(
-        output_rows,
-        min_duration_sec=0.65,
-        min_chars=5,
-        max_gap_sec=1.20,
-        protect_voice_boundary=True,
-    )
-    return normalize_editor_dataframe(pd.DataFrame(repaired_rows))
+    return refresh_risk_columns(pd.DataFrame(out_rows))
 
 def apply_voice_to_segment_ranges(range_text: str, voice_label: str, speaker_role: str = "Tùy chỉnh") -> int:
     df = st.session_state.get("editor_df")
@@ -1002,6 +1443,12 @@ def split_segment(
     row2["raw_vi_text"] = vi_part_2.strip()
     row1["vi_text"] = vi_part_1.strip()
     row2["vi_text"] = vi_part_2.strip()
+    row1["auto_split_from"] = row.get("auto_split_from") or segment_id
+    row2["auto_split_from"] = row.get("auto_split_from") or segment_id
+    row1["auto_split_part"] = 1
+    row2["auto_split_part"] = 2
+    row1["auto_split_total"] = 2
+    row2["auto_split_total"] = 2
 
     new_df = pd.concat([df[~mask].copy(), pd.DataFrame([row1, row2])], ignore_index=True)
     st.session_state["editor_df"] = normalize_editor_dataframe(new_df)
@@ -1120,6 +1567,9 @@ def save_edited_bilingual(bilingual_path: str | Path, edited_df: pd.DataFrame) -
                 "rate_label": rate_label,
                 "rate_manual": bool(row.get("rate_manual", False)),
                 "manual_edited": vi_text != raw_vi_text,
+                "auto_split_from": row.get("auto_split_from"),
+                "auto_split_part": row.get("auto_split_part"),
+                "auto_split_total": row.get("auto_split_total"),
             }
         )
 
@@ -1536,674 +1986,681 @@ with st.expander("🌐 Glossary theo lĩnh vực", expanded=True):
         height=110,
     )
 
-# 0.5 Chọn nguồn video
-st.markdown('<div class="vp-section-title">0.5. Chọn nguồn video</div>', unsafe_allow_html=True)
-st.markdown('<div class="vp-section-caption">Chạy một video để kiểm tra thủ công, hoặc dùng batch runner nhẹ bên dưới cho nhiều video.</div>', unsafe_allow_html=True)
 
-if "single_video_input_path" not in st.session_state:
-    st.session_state.single_video_input_path = ""
+single_tab, batch_tab = st.tabs(["🎞️ Render 1 video", "📦 Render nhiều video (Batch)"])
 
-input_path: Path | None = None
-if st.session_state.single_video_input_path:
-    cached_input_path = Path(st.session_state.single_video_input_path)
-    if cached_input_path.exists():
-        input_path = cached_input_path
+with single_tab:
+    # 0.5 Chọn nguồn video
+    st.markdown('<div class="vp-section-title">0.5. Chọn nguồn video</div>', unsafe_allow_html=True)
+    st.markdown('<div class="vp-section-caption">Chạy một video để kiểm tra thủ công. Nếu cần chạy nhiều video, chuyển sang tab Batch process.</div>', unsafe_allow_html=True)
 
-with st.container(border=True):
-    source_mode = st.radio("Nguồn video", ["Upload file local", "YouTube URL"], horizontal=True)
+    if "single_video_input_path" not in st.session_state:
+        st.session_state.single_video_input_path = ""
 
-    if source_mode == "Upload file local":
-        uploaded_file = st.file_uploader(
-            "Upload 1 video ngắn",
-            type=["mp4", "mov", "mkv", "avi", "webm"],
-        )
-        if uploaded_file is not None:
-            input_dir = PROJECT_ROOT / "data" / "input"
-            input_dir.mkdir(parents=True, exist_ok=True)
-            input_path = input_dir / Path(uploaded_file.name).name
-            with input_path.open("wb") as f:
-                f.write(uploaded_file.getbuffer())
-            st.session_state.single_video_input_path = str(input_path)
-            st.success(f"Đã nhận video local: {input_path.name}")
-
-    else:
-        youtube_url = st.text_input("Dán link YouTube", placeholder="https://www.youtube.com/watch?v=...")
-        youtube_name = st.text_input("Tên file lưu", value="youtube_video")
-        if st.button("⬇️ Tải video từ YouTube"):
-            if not youtube_url.strip():
-                st.error("Bạn cần dán YouTube URL trước.")
-            else:
-                try:
-                    with st.spinner("Đang tải video YouTube..."):
-                        download_result = download_youtube_to_input(
-                            youtube_url.strip(),
-                            max_height=720,
-                        )
-
-                    if isinstance(download_result, (str, Path)):
-                        input_path = Path(download_result)
-                    elif isinstance(download_result, dict):
-                        video_path = (
-                            download_result.get("video_path")
-                            or download_result.get("path")
-                            or download_result.get("output_path")
-                        )
-                        if not video_path:
-                            raise RuntimeError(f"Không tìm thấy video_path trong kết quả tải YouTube: {download_result}")
-                        input_path = Path(video_path)
-                    else:
-                        raise RuntimeError(f"Kết quả tải YouTube không hợp lệ: {download_result}")
-
-                    st.session_state.single_video_input_path = str(input_path)
-                    st.success(f"Đã tải video: {input_path.name}")
-
-                    if isinstance(download_result, dict):
-                        title = download_result.get("title", "")
-                        if title:
-                            st.caption(f"Title: {title}")
-                except Exception as e:
-                    st.error(f"Lỗi tải YouTube: {e}")
-
-# Batch runner đặt dưới phần chọn nguồn video để bố cục không bị nhảy lên đầu trang
-run_batch_process_ui()
-
-if input_path is not None and input_path.exists():
-    st.markdown('<div class="vp-section-title">1. Chạy transcript + dịch</div>', unsafe_allow_html=True)
-    st.video(str(input_path))
+    input_path: Path | None = None
+    if st.session_state.single_video_input_path:
+        cached_input_path = Path(st.session_state.single_video_input_path)
+        if cached_input_path.exists():
+            input_path = cached_input_path
 
     with st.container(border=True):
-        col_run, col_hint = st.columns([0.38, 0.62], vertical_alignment="center")
-        with col_run:
-            prepare_clicked = st.button("🚀 Bước 1: Tạo transcript + dịch", type="primary")
-        with col_hint:
-            st.caption("Sau bước này bạn sẽ kiểm tra bảng dịch, tách/gộp segment, gán speaker/voice rồi render.")
+        source_mode = st.radio("Nguồn video", ["Upload file local", "YouTube URL"], horizontal=True)
 
-    if prepare_clicked:
-        run_prepare_translation(input_path, selected_domain, selected_glossary_files, quick_replacement_text)
+        if source_mode == "Upload file local":
+            uploaded_file = st.file_uploader(
+                "Upload 1 video ngắn",
+                type=["mp4", "mov", "mkv", "avi", "webm"],
+            )
+            if uploaded_file is not None:
+                input_dir = PROJECT_ROOT / "data" / "input"
+                input_dir.mkdir(parents=True, exist_ok=True)
+                input_path = input_dir / Path(uploaded_file.name).name
+                with input_path.open("wb") as f:
+                    f.write(uploaded_file.getbuffer())
+                st.session_state.single_video_input_path = str(input_path)
+                st.success(f"Đã nhận video local: {input_path.name}")
 
-# Editor
-if "prepare_result" in st.session_state and "editor_df" in st.session_state:
-    prepare_result = st.session_state["prepare_result"]
-    bilingual_path = prepare_result["bilingual_transcript_path"]
-    video_stem = prepare_result["video_stem"]
-    st.divider()
-    st.subheader("2. Kiểm tra và chỉnh sửa bản dịch")
+        else:
+            youtube_url = st.text_input("Dán link YouTube", placeholder="https://www.youtube.com/watch?v=...")
+            youtube_name = st.text_input("Tên file lưu", value="youtube_video")
+            if st.button("⬇️ Tải video từ YouTube"):
+                if not youtube_url.strip():
+                    st.error("Bạn cần dán YouTube URL trước.")
+                else:
+                    try:
+                        with st.spinner("Đang tải video YouTube..."):
+                            download_result = download_youtube_to_input(
+                                youtube_url.strip(),
+                                max_height=720,
+                            )
 
-    editor_df = normalize_editor_dataframe(st.session_state["editor_df"])
-    st.session_state["editor_df"] = editor_df
-    quality_df = quality_check_dataframe(editor_df)
+                        if isinstance(download_result, (str, Path)):
+                            input_path = Path(download_result)
+                        elif isinstance(download_result, dict):
+                            video_path = (
+                                download_result.get("video_path")
+                                or download_result.get("path")
+                                or download_result.get("output_path")
+                            )
+                            if not video_path:
+                                raise RuntimeError(f"Không tìm thấy video_path trong kết quả tải YouTube: {download_result}")
+                            input_path = Path(video_path)
+                        else:
+                            raise RuntimeError(f"Kết quả tải YouTube không hợp lệ: {download_result}")
 
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
-    col1.metric("Raw", prepare_result.get("raw_segments_count", "-"))
-    col2.metric("Segments", len(editor_df))
-    col3.metric("Đã chỉnh", get_changed_count(editor_df))
-    col4.metric("Hơi dài", int((editor_df["tts_risk"] == "Hơi dài").sum()))
-    col5.metric("Quá dài", int((editor_df["tts_risk"] == "Quá dài").sum()))
-    col6.metric("Cảnh báo", len(quality_df))
+                        st.session_state.single_video_input_path = str(input_path)
+                        st.success(f"Đã tải video: {input_path.name}")
 
-    st.caption(f"Glossary domain: **{st.session_state.get('selected_domain', 'N/A')}** · Replacements loaded: **{st.session_state.get('runtime_replacements_count', 0)}**")
+                        if isinstance(download_result, dict):
+                            title = download_result.get("title", "")
+                            if title:
+                                st.caption(f"Title: {title}")
+                    except Exception as e:
+                        st.error(f"Lỗi tải YouTube: {e}")
 
-    edited_candidate = PROJECT_ROOT / "data" / "transcripts" / f"{video_stem}_bilingual_edited.json"
-    if edited_candidate.exists():
-        with st.expander("💾 Có bản chỉnh sửa cũ", expanded=False):
-            st.write(f"Tìm thấy file: `{edited_candidate}`")
-            if st.button("Tải lại bản chỉnh sửa cũ", width="stretch"):
-                edited_data = load_json(edited_candidate)
-                st.session_state["editor_df"] = build_editor_dataframe(edited_data)
-                st.session_state["edited_bilingual_path"] = str(edited_candidate)
-                st.success("Đã tải lại bản chỉnh sửa cũ.")
+    # Batch runner đặt dưới phần chọn nguồn video để bố cục không bị nhảy lên đầu trang
+
+    if input_path is not None and input_path.exists():
+        st.markdown('<div class="vp-section-title">1. Chạy transcript + dịch</div>', unsafe_allow_html=True)
+        st.video(str(input_path))
+
+        with st.container(border=True):
+            col_run, col_hint = st.columns([0.38, 0.62], vertical_alignment="center")
+            with col_run:
+                prepare_clicked = st.button("🚀 Bước 1: Tạo transcript + dịch", type="primary")
+            with col_hint:
+                st.caption("Sau bước này bạn sẽ kiểm tra bảng dịch, tách/gộp segment, gán speaker/voice rồi render.")
+
+        if prepare_clicked:
+            run_prepare_translation(input_path, selected_domain, selected_glossary_files, quick_replacement_text)
+
+    # Editor
+    if "prepare_result" in st.session_state and "editor_df" in st.session_state:
+        prepare_result = st.session_state["prepare_result"]
+        bilingual_path = prepare_result["bilingual_transcript_path"]
+        video_stem = prepare_result["video_stem"]
+        st.divider()
+        st.subheader("2. Kiểm tra và chỉnh sửa bản dịch")
+
+        editor_df = normalize_editor_dataframe(st.session_state["editor_df"])
+        st.session_state["editor_df"] = editor_df
+        quality_df = quality_check_dataframe(editor_df)
+
+        col1, col2, col3, col4, col5, col6 = st.columns(6)
+        col1.metric("Raw", prepare_result.get("raw_segments_count", "-"))
+        col2.metric("Segments", len(editor_df))
+        col3.metric("Đã chỉnh", get_changed_count(editor_df))
+        col4.metric("Hơi dài", int((editor_df["tts_risk"] == "Hơi dài").sum()))
+        col5.metric("Quá dài", int((editor_df["tts_risk"] == "Quá dài").sum()))
+        col6.metric("Cảnh báo", len(quality_df))
+
+        st.caption(f"Glossary domain: **{st.session_state.get('selected_domain', 'N/A')}** · Replacements loaded: **{st.session_state.get('runtime_replacements_count', 0)}**")
+
+        edited_candidate = PROJECT_ROOT / "data" / "transcripts" / f"{video_stem}_bilingual_edited.json"
+        if edited_candidate.exists():
+            with st.expander("💾 Có bản chỉnh sửa cũ", expanded=False):
+                st.write(f"Tìm thấy file: `{edited_candidate}`")
+                if st.button("Tải lại bản chỉnh sửa cũ", width="stretch"):
+                    edited_data = load_json(edited_candidate)
+                    st.session_state["editor_df"] = build_editor_dataframe(edited_data)
+                    st.session_state["edited_bilingual_path"] = str(edited_candidate)
+                    st.success("Đã tải lại bản chỉnh sửa cũ.")
+                    st.rerun()
+
+        tab_table, tab_detail, tab_quality, tab_render = st.tabs(["📋 Bảng dịch", "✂️ Sửa / tách / phân vai", "✅ Kiểm tra chất lượng", "🎙️ Tạo lồng tiếng/video"])
+
+        with tab_table:
+            st.markdown("#### Bảng song ngữ")
+            search_keyword = st.text_input("Tìm kiếm theo ID, tiếng Anh, tiếng Việt, trạng thái, voice hoặc speaker", value="", placeholder="Ví dụ: flights, Trung Đông, 13, quá dài, Speaker B...")
+            filtered_df = filter_editor_dataframe(editor_df, search_keyword)
+            edited_table_df = st.data_editor(
+                filtered_df,
+                width="stretch",
+                height=560,
+                hide_index=True,
+                disabled=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "source_text", "raw_vi_text", "voice", "rate"],
+                column_order=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "speaker_role", "voice_label", "rate_label", "source_text", "raw_vi_text", "vi_text"],
+                column_config={
+                    "segment_id": st.column_config.NumberColumn("ID", width="small"),
+                    "start": st.column_config.NumberColumn("Start", width="small"),
+                    "end": st.column_config.NumberColumn("End", width="small"),
+                    "duration": st.column_config.NumberColumn("Duration", width="small"),
+                    "tts_risk": st.column_config.TextColumn("TTS risk", width="small"),
+                    "chars_per_sec": st.column_config.NumberColumn("Chars/s", width="small"),
+                    "speaker_role": st.column_config.SelectboxColumn("Speaker", options=SPEAKER_ROLE_OPTIONS, required=True, width="medium"),
+                    "voice_label": st.column_config.SelectboxColumn("Voice", options=list(VOICE_OPTIONS.keys()), required=True, width="medium"),
+                    "rate_label": st.column_config.SelectboxColumn("Rate", options=list(RATE_OPTIONS.keys()), required=True, width="medium"),
+                    "source_text": st.column_config.TextColumn("Source text", width="large"),
+                    "raw_vi_text": st.column_config.TextColumn("Raw VI", width="large"),
+                    "vi_text": st.column_config.TextColumn("Final VI - có thể sửa", width="large"),
+                },
+                key=f"editor_table_{st.session_state.get('editor_version', 0)}",
+            )
+            if not filtered_df.empty:
+                current = st.session_state["editor_df"]
+                for _, row in edited_table_df.iterrows():
+                    sid = int(row["segment_id"])
+                    mask = current["segment_id"] == sid
+                    if mask.any():
+                        old_voice = str(current.loc[mask, "voice_label"].iloc[0])
+                        old_rate = str(current.loc[mask, "rate_label"].iloc[0])
+                        new_voice = canonical_voice_label(row.get("voice_label"))
+                        new_rate_label = canonical_rate_label(row.get("rate_label"))
+                        st.session_state["editor_df"].loc[mask, "vi_text"] = str(row.get("vi_text", "")).strip()
+                        st.session_state["editor_df"].loc[mask, "speaker_role"] = str(row.get("speaker_role", "Mặc định"))
+                        st.session_state["editor_df"].loc[mask, "voice_label"] = new_voice
+                        st.session_state["editor_df"].loc[mask, "voice"] = get_voice_value(new_voice)
+                        st.session_state["editor_df"].loc[mask, "rate_label"] = new_rate_label
+                        st.session_state["editor_df"].loc[mask, "rate"] = get_rate_value(new_rate_label)
+                        if new_voice != old_voice:
+                            st.session_state["editor_df"].loc[mask, "voice_manual"] = True
+                        if new_rate_label != old_rate:
+                            st.session_state["editor_df"].loc[mask, "rate_manual"] = True
+                st.session_state["editor_df"] = normalize_editor_dataframe(st.session_state["editor_df"])
+
+        with tab_detail:
+            st.markdown("#### Công cụ chỉnh segment")
+            role_voice_map_ui = build_role_voice_map(
+                st.selectbox("Voice cho Speaker A / Người dẫn", options=list(VOICE_OPTIONS.keys()), index=0, key="role_a_voice"),
+                st.selectbox("Voice cho Speaker B / Khách mời", options=list(VOICE_OPTIONS.keys()), index=1, key="role_b_voice"),
+                st.selectbox("Voice cho Speaker C", options=list(VOICE_OPTIONS.keys()), index=0, key="role_c_voice"),
+            )
+
+            with st.expander("🎭 Gán speaker role / voice hàng loạt", expanded=True):
+                col_role, col_voice = st.columns(2)
+                with col_role:
+                    with st.form("bulk_role_form"):
+                        role_range_text = st.text_input("Khoảng segment gán role", placeholder="Ví dụ: 1-3,7")
+                        bulk_role = st.selectbox("Speaker role", options=[r for r in SPEAKER_ROLE_OPTIONS if r != "Mặc định"], index=0)
+                        submitted_role = st.form_submit_button("Áp dụng speaker role", width="stretch")
+                        if submitted_role:
+                            try:
+                                count = apply_role_to_segment_ranges(role_range_text, bulk_role, role_voice_map_ui)
+                                st.success(f"Đã gán role cho {count} segment.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error("Khoảng segment/role không hợp lệ. Ví dụ đúng: 1-3,7")
+                                st.exception(e)
+                with col_voice:
+                    with st.form("bulk_voice_form"):
+                        voice_range_text = st.text_input("Khoảng segment gán voice", placeholder="Ví dụ: 1-3,7")
+                        bulk_voice_label = st.selectbox("Voice cần gán", options=list(VOICE_OPTIONS.keys()), index=1)
+                        submitted_voice = st.form_submit_button("Áp dụng voice", width="stretch")
+                        if submitted_voice:
+                            try:
+                                count = apply_voice_to_segment_ranges(voice_range_text, bulk_voice_label)
+                                st.success(f"Đã gán voice cho {count} segment.")
+                                st.rerun()
+                            except Exception as e:
+                                st.error("Khoảng segment không hợp lệ. Ví dụ đúng: 1-3,7")
+                                st.exception(e)
+
+            with st.expander("🔗 Gộp segment bị tách cụt", expanded=False):
+                with st.form("merge_form"):
+                    merge_range_text = st.text_input("Nhập khoảng segment cần gộp", placeholder="Ví dụ: 8-9 hoặc 14-16")
+                    merge_voice_strategy = st.selectbox("Giọng sau khi gộp", options=["Giữ giọng segment đầu", "Giữ giọng segment cuối"], index=0)
+                    submitted_merge = st.form_submit_button("Gộp các segment này", width="stretch")
+                    if submitted_merge:
+                        try:
+                            count = merge_segment_ranges(merge_range_text, voice_strategy="last" if "cuối" in merge_voice_strategy else "first")
+                            st.success(f"Đã gộp {count} segment.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error("Khoảng segment không hợp lệ hoặc chưa đủ segment để gộp.")
+                            st.exception(e)
+
+            st.markdown("#### Sửa từng segment + tách segment + nghe thử TTS")
+            segment_ids = st.session_state["editor_df"]["segment_id"].astype(int).tolist()
+            selected_segment_id = st.selectbox("Chọn segment cần sửa", options=segment_ids, index=0)
+            selected_row = st.session_state["editor_df"][st.session_state["editor_df"]["segment_id"] == int(selected_segment_id)].iloc[0]
+
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("ID", int(selected_row["segment_id"]))
+            c2.metric("Start", f"{float(selected_row['start']):.2f}s")
+            c3.metric("End", f"{float(selected_row['end']):.2f}s")
+            c4.metric("Risk", str(selected_row["tts_risk"]))
+            c5.metric("Chars/s", f"{float(selected_row['chars_per_sec']):.1f}")
+
+            col_seg_voice, col_seg_rate = st.columns(2)
+            with col_seg_voice:
+                current_voice_label = canonical_voice_label(selected_row.get("voice_label"))
+                voice_index = list(VOICE_OPTIONS.keys()).index(current_voice_label) if current_voice_label in VOICE_OPTIONS else 0
+                segment_voice_label = st.selectbox("Voice của segment", options=list(VOICE_OPTIONS.keys()), index=voice_index, key=f"segment_voice_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
+            with col_seg_rate:
+                current_rate_label = canonical_rate_label(selected_row.get("rate_label"), selected_row.get("rate"))
+                rate_index = list(RATE_OPTIONS.keys()).index(current_rate_label) if current_rate_label in RATE_OPTIONS else 1
+                segment_rate_label = st.selectbox("Rate của segment", options=list(RATE_OPTIONS.keys()), index=rate_index, key=f"segment_rate_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
+
+            st.markdown("**Source text**")
+            source_area = st.text_area("Source", value=str(selected_row["source_text"]), height=100, label_visibility="collapsed")
+            st.markdown("**Bản dịch thô / raw VI**")
+            raw_area = st.text_area("Raw VI", value=str(selected_row["raw_vi_text"]), height=100, disabled=True, label_visibility="collapsed")
+            st.markdown("**Bản cuối dùng để TTS / Final VI**")
+            new_vi_text = st.text_area("Final VI", value=str(selected_row["vi_text"]), height=140, label_visibility="collapsed", key=f"segment_text_area_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
+
+            col_update, col_restore = st.columns(2)
+            if col_update.button("Cập nhật đoạn này", type="primary", width="stretch"):
+                update_segment_text(int(selected_segment_id), new_vi_text)
+                update_segment_voice(int(selected_segment_id), segment_voice_label)
+                update_segment_rate(int(selected_segment_id), segment_rate_label, manual=True)
+                mask = st.session_state["editor_df"]["segment_id"] == int(selected_segment_id)
+                st.session_state["editor_df"].loc[mask, "source_text"] = source_area.strip()
+                st.success(f"Đã cập nhật segment {selected_segment_id}.")
+                st.rerun()
+            if col_restore.button("Khôi phục về raw VI", width="stretch"):
+                update_segment_text(int(selected_segment_id), str(selected_row["raw_vi_text"]))
+                st.success(f"Đã khôi phục segment {selected_segment_id}.")
                 st.rerun()
 
-    tab_table, tab_detail, tab_quality, tab_render = st.tabs(["📋 Bảng dịch", "✂️ Sửa / tách / phân vai", "✅ Kiểm tra chất lượng", "🎙️ Tạo lồng tiếng/video"])
-
-    with tab_table:
-        st.markdown("#### Bảng song ngữ")
-        search_keyword = st.text_input("Tìm kiếm theo ID, tiếng Anh, tiếng Việt, trạng thái, voice hoặc speaker", value="", placeholder="Ví dụ: flights, Trung Đông, 13, quá dài, Speaker B...")
-        filtered_df = filter_editor_dataframe(editor_df, search_keyword)
-        edited_table_df = st.data_editor(
-            filtered_df,
-            width="stretch",
-            height=560,
-            hide_index=True,
-            disabled=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "source_text", "raw_vi_text", "voice", "rate"],
-            column_order=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "speaker_role", "voice_label", "rate_label", "source_text", "raw_vi_text", "vi_text"],
-            column_config={
-                "segment_id": st.column_config.NumberColumn("ID", width="small"),
-                "start": st.column_config.NumberColumn("Start", width="small"),
-                "end": st.column_config.NumberColumn("End", width="small"),
-                "duration": st.column_config.NumberColumn("Duration", width="small"),
-                "tts_risk": st.column_config.TextColumn("TTS risk", width="small"),
-                "chars_per_sec": st.column_config.NumberColumn("Chars/s", width="small"),
-                "speaker_role": st.column_config.SelectboxColumn("Speaker", options=SPEAKER_ROLE_OPTIONS, required=True, width="medium"),
-                "voice_label": st.column_config.SelectboxColumn("Voice", options=list(VOICE_OPTIONS.keys()), required=True, width="medium"),
-                "rate_label": st.column_config.SelectboxColumn("Rate", options=list(RATE_OPTIONS.keys()), required=True, width="medium"),
-                "source_text": st.column_config.TextColumn("Source text", width="large"),
-                "raw_vi_text": st.column_config.TextColumn("Raw VI", width="large"),
-                "vi_text": st.column_config.TextColumn("Final VI - có thể sửa", width="large"),
-            },
-            key=f"editor_table_{st.session_state.get('editor_version', 0)}",
-        )
-        if not filtered_df.empty:
-            current = st.session_state["editor_df"]
-            for _, row in edited_table_df.iterrows():
-                sid = int(row["segment_id"])
-                mask = current["segment_id"] == sid
-                if mask.any():
-                    old_voice = str(current.loc[mask, "voice_label"].iloc[0])
-                    old_rate = str(current.loc[mask, "rate_label"].iloc[0])
-                    new_voice = canonical_voice_label(row.get("voice_label"))
-                    new_rate_label = canonical_rate_label(row.get("rate_label"))
-                    st.session_state["editor_df"].loc[mask, "vi_text"] = str(row.get("vi_text", "")).strip()
-                    st.session_state["editor_df"].loc[mask, "speaker_role"] = str(row.get("speaker_role", "Mặc định"))
-                    st.session_state["editor_df"].loc[mask, "voice_label"] = new_voice
-                    st.session_state["editor_df"].loc[mask, "voice"] = get_voice_value(new_voice)
-                    st.session_state["editor_df"].loc[mask, "rate_label"] = new_rate_label
-                    st.session_state["editor_df"].loc[mask, "rate"] = get_rate_value(new_rate_label)
-                    if new_voice != old_voice:
-                        st.session_state["editor_df"].loc[mask, "voice_manual"] = True
-                    if new_rate_label != old_rate:
-                        st.session_state["editor_df"].loc[mask, "rate_manual"] = True
-            st.session_state["editor_df"] = normalize_editor_dataframe(st.session_state["editor_df"])
-
-    with tab_detail:
-        st.markdown("#### Công cụ chỉnh segment")
-        role_voice_map_ui = build_role_voice_map(
-            st.selectbox("Voice cho Speaker A / Người dẫn", options=list(VOICE_OPTIONS.keys()), index=0, key="role_a_voice"),
-            st.selectbox("Voice cho Speaker B / Khách mời", options=list(VOICE_OPTIONS.keys()), index=1, key="role_b_voice"),
-            st.selectbox("Voice cho Speaker C", options=list(VOICE_OPTIONS.keys()), index=0, key="role_c_voice"),
-        )
-
-        with st.expander("🎭 Gán speaker role / voice hàng loạt", expanded=True):
-            col_role, col_voice = st.columns(2)
-            with col_role:
-                with st.form("bulk_role_form"):
-                    role_range_text = st.text_input("Khoảng segment gán role", placeholder="Ví dụ: 1-3,7")
-                    bulk_role = st.selectbox("Speaker role", options=[r for r in SPEAKER_ROLE_OPTIONS if r != "Mặc định"], index=0)
-                    submitted_role = st.form_submit_button("Áp dụng speaker role", width="stretch")
-                    if submitted_role:
-                        try:
-                            count = apply_role_to_segment_ranges(role_range_text, bulk_role, role_voice_map_ui)
-                            st.success(f"Đã gán role cho {count} segment.")
-                            st.rerun()
-                        except Exception as e:
-                            st.error("Khoảng segment/role không hợp lệ. Ví dụ đúng: 1-3,7")
-                            st.exception(e)
-            with col_voice:
-                with st.form("bulk_voice_form"):
-                    voice_range_text = st.text_input("Khoảng segment gán voice", placeholder="Ví dụ: 1-3,7")
-                    bulk_voice_label = st.selectbox("Voice cần gán", options=list(VOICE_OPTIONS.keys()), index=1)
-                    submitted_voice = st.form_submit_button("Áp dụng voice", width="stretch")
-                    if submitted_voice:
-                        try:
-                            count = apply_voice_to_segment_ranges(voice_range_text, bulk_voice_label)
-                            st.success(f"Đã gán voice cho {count} segment.")
-                            st.rerun()
-                        except Exception as e:
-                            st.error("Khoảng segment không hợp lệ. Ví dụ đúng: 1-3,7")
-                            st.exception(e)
-
-        with st.expander("🔗 Gộp segment bị tách cụt", expanded=False):
-            with st.form("merge_form"):
-                merge_range_text = st.text_input("Nhập khoảng segment cần gộp", placeholder="Ví dụ: 8-9 hoặc 14-16")
-                merge_voice_strategy = st.selectbox("Giọng sau khi gộp", options=["Giữ giọng segment đầu", "Giữ giọng segment cuối"], index=0)
-                submitted_merge = st.form_submit_button("Gộp các segment này", width="stretch")
-                if submitted_merge:
+            with st.expander("✂️ Tách segment này", expanded=False):
+                split_default = round((float(selected_row["start"]) + float(selected_row["end"])) / 2, 2)
+                split_time = st.slider(
+                    "Thời điểm tách",
+                    min_value=float(selected_row["start"]) + 0.1,
+                    max_value=float(selected_row["end"]) - 0.1,
+                    value=split_default,
+                    step=0.1,
+                )
+                src1, src2 = split_text_suggestion(str(selected_row["source_text"]))
+                vi1, vi2 = split_text_suggestion(str(selected_row["vi_text"]))
+                split_src_1 = st.text_area("Source phần 1", value=src1, height=80)
+                split_vi_1 = st.text_area("VI phần 1", value=vi1, height=90)
+                split_src_2 = st.text_area("Source phần 2", value=src2, height=80)
+                split_vi_2 = st.text_area("VI phần 2", value=vi2, height=90)
+                if st.button("Tách segment này", width="stretch"):
                     try:
-                        count = merge_segment_ranges(merge_range_text, voice_strategy="last" if "cuối" in merge_voice_strategy else "first")
-                        st.success(f"Đã gộp {count} segment.")
+                        split_segment(int(selected_segment_id), split_time, split_src_1, split_src_2, split_vi_1, split_vi_2)
+                        st.success("Đã tách segment.")
                         st.rerun()
                     except Exception as e:
-                        st.error("Khoảng segment không hợp lệ hoặc chưa đủ segment để gộp.")
+                        st.error("Không tách được segment.")
                         st.exception(e)
 
-        st.markdown("#### Sửa từng segment + tách segment + nghe thử TTS")
-        segment_ids = st.session_state["editor_df"]["segment_id"].astype(int).tolist()
-        selected_segment_id = st.selectbox("Chọn segment cần sửa", options=segment_ids, index=0)
-        selected_row = st.session_state["editor_df"][st.session_state["editor_df"]["segment_id"] == int(selected_segment_id)].iloc[0]
+            st.markdown("#### Nghe thử TTS đoạn này")
+            if st.button("Tạo và nghe thử audio đoạn này", width="stretch"):
+                with st.spinner("Đang tạo preview TTS cho đoạn này..."):
+                    try:
+                        preview_audio_path = make_preview_audio(
+                            segment_id=int(selected_segment_id),
+                            text=new_vi_text,
+                            voice=get_voice_value(segment_voice_label),
+                            rate=get_rate_value(segment_rate_label),
+                        )
+                        st.session_state["preview_audio_path"] = preview_audio_path
+                        st.success("Đã tạo preview audio.")
+                    except Exception as e:
+                        st.error("Lỗi khi tạo preview TTS.")
+                        st.exception(e)
+            preview_audio_path = st.session_state.get("preview_audio_path")
+            if preview_audio_path and Path(preview_audio_path).exists():
+                st.audio(Path(preview_audio_path).read_bytes(), format="audio/mp3")
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("ID", int(selected_row["segment_id"]))
-        c2.metric("Start", f"{float(selected_row['start']):.2f}s")
-        c3.metric("End", f"{float(selected_row['end']):.2f}s")
-        c4.metric("Risk", str(selected_row["tts_risk"]))
-        c5.metric("Chars/s", f"{float(selected_row['chars_per_sec']):.1f}")
+        with tab_quality:
+            st.markdown("#### Kiểm tra chất lượng trước khi render")
 
-        col_seg_voice, col_seg_rate = st.columns(2)
-        with col_seg_voice:
-            current_voice_label = canonical_voice_label(selected_row.get("voice_label"))
-            voice_index = list(VOICE_OPTIONS.keys()).index(current_voice_label) if current_voice_label in VOICE_OPTIONS else 0
-            segment_voice_label = st.selectbox("Voice của segment", options=list(VOICE_OPTIONS.keys()), index=voice_index, key=f"segment_voice_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
-        with col_seg_rate:
-            current_rate_label = canonical_rate_label(selected_row.get("rate_label"), selected_row.get("rate"))
-            rate_index = list(RATE_OPTIONS.keys()).index(current_rate_label) if current_rate_label in RATE_OPTIONS else 1
-            segment_rate_label = st.selectbox("Rate của segment", options=list(RATE_OPTIONS.keys()), index=rate_index, key=f"segment_rate_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
+            qdf = quality_check_dataframe(st.session_state["editor_df"])
 
-        st.markdown("**Source text**")
-        source_area = st.text_area("Source", value=str(selected_row["source_text"]), height=100, label_visibility="collapsed")
-        st.markdown("**Bản dịch thô / raw VI**")
-        raw_area = st.text_area("Raw VI", value=str(selected_row["raw_vi_text"]), height=100, disabled=True, label_visibility="collapsed")
-        st.markdown("**Bản cuối dùng để TTS / Final VI**")
-        new_vi_text = st.text_area("Final VI", value=str(selected_row["vi_text"]), height=140, label_visibility="collapsed", key=f"segment_text_area_{selected_segment_id}_{st.session_state.get('editor_version', 0)}")
+            if qdf.empty:
+                st.success("Không phát hiện cảnh báo đáng kể.")
+            else:
+                st.dataframe(qdf, width="stretch", height=420)
+                st.caption(
+                    "Các cảnh báo này không chặn render, nhưng nên xử lý các dòng "
+                    "'Nặng' và 'Cảnh báo' trước khi demo."
+                )
 
-        col_update, col_restore = st.columns(2)
-        if col_update.button("Cập nhật đoạn này", type="primary", width="stretch"):
-            update_segment_text(int(selected_segment_id), new_vi_text)
-            update_segment_voice(int(selected_segment_id), segment_voice_label)
-            update_segment_rate(int(selected_segment_id), segment_rate_label, manual=True)
-            mask = st.session_state["editor_df"]["segment_id"] == int(selected_segment_id)
-            st.session_state["editor_df"].loc[mask, "source_text"] = source_area.strip()
-            st.success(f"Đã cập nhật segment {selected_segment_id}.")
-            st.rerun()
-        if col_restore.button("Khôi phục về raw VI", width="stretch"):
-            update_segment_text(int(selected_segment_id), str(selected_row["raw_vi_text"]))
-            st.success(f"Đã khôi phục segment {selected_segment_id}.")
-            st.rerun()
+            st.markdown("#### Sửa nhanh segment dài")
 
-        with st.expander("✂️ Tách segment này", expanded=False):
-            split_default = round((float(selected_row["start"]) + float(selected_row["end"])) / 2, 2)
-            split_time = st.slider(
-                "Thời điểm tách",
-                min_value=float(selected_row["start"]) + 0.1,
-                max_value=float(selected_row["end"]) - 0.1,
-                value=split_default,
-                step=0.1,
-            )
-            src1, src2 = split_text_suggestion(str(selected_row["source_text"]))
-            vi1, vi2 = split_text_suggestion(str(selected_row["vi_text"]))
-            split_src_1 = st.text_area("Source phần 1", value=src1, height=80)
-            split_vi_1 = st.text_area("VI phần 1", value=vi1, height=90)
-            split_src_2 = st.text_area("Source phần 2", value=src2, height=80)
-            split_vi_2 = st.text_area("VI phần 2", value=vi2, height=90)
-            if st.button("Tách segment này", width="stretch"):
-                try:
-                    split_segment(int(selected_segment_id), split_time, split_src_1, split_src_2, split_vi_1, split_vi_2)
-                    st.success("Đã tách segment.")
-                    st.rerun()
-                except Exception as e:
-                    st.error("Không tách được segment.")
-                    st.exception(e)
-
-        st.markdown("#### Nghe thử TTS đoạn này")
-        if st.button("Tạo và nghe thử audio đoạn này", width="stretch"):
-            with st.spinner("Đang tạo preview TTS cho đoạn này..."):
-                try:
-                    preview_audio_path = make_preview_audio(
-                        segment_id=int(selected_segment_id),
-                        text=new_vi_text,
-                        voice=get_voice_value(segment_voice_label),
-                        rate=get_rate_value(segment_rate_label),
-                    )
-                    st.session_state["preview_audio_path"] = preview_audio_path
-                    st.success("Đã tạo preview audio.")
-                except Exception as e:
-                    st.error("Lỗi khi tạo preview TTS.")
-                    st.exception(e)
-        preview_audio_path = st.session_state.get("preview_audio_path")
-        if preview_audio_path and Path(preview_audio_path).exists():
-            st.audio(Path(preview_audio_path).read_bytes(), format="audio/mp3")
-
-    with tab_quality:
-        st.markdown("#### Kiểm tra chất lượng trước khi render")
-
-        qdf = quality_check_dataframe(st.session_state["editor_df"])
-
-        if qdf.empty:
-            st.success("Không phát hiện cảnh báo đáng kể.")
-        else:
-            st.dataframe(qdf, width="stretch", height=420)
-            st.caption(
-                "Các cảnh báo này không chặn render, nhưng nên xử lý các dòng "
-                "'Nặng' và 'Cảnh báo' trước khi demo."
-            )
-
-        st.markdown("#### Sửa nhanh segment dài")
-
-        if st.button("Tự động tách các segment quá dài", width="stretch", key="auto_split_long_segments"):
-            st.session_state["editor_df"] = auto_split_long_segments_df(
-                st.session_state["editor_df"],
-                max_duration=12.0,
-                max_chars=220,
-            )
-            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-            st.success("Đã tự động tách các segment dài. Hãy kiểm tra lại bảng editor.")
-            st.rerun()
+            if st.button("Tự động tách các segment quá dài", width="stretch", key="auto_split_long_segments"):
+                st.session_state["editor_df"] = auto_split_long_segments_df(
+                    st.session_state["editor_df"],
+                    max_duration=15.0,
+                    max_chars=240,
+                )
+                st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+                st.success("Đã tự động tách các segment dài. Hãy kiểm tra lại bảng editor.")
+                st.rerun()
 
 
-    with tab_render:
-        st.markdown("#### Cấu hình lồng tiếng/video")
-        col_voice, col_rate = st.columns(2)
-        with col_voice:
-            default_voice_label = st.selectbox("Giọng mặc định", options=list(VOICE_OPTIONS.keys()), index=0)
-            voice_render_mode_label = st.selectbox("Cách dùng giọng khi render", options=list(VOICE_RENDER_MODE_OPTIONS.keys()), index=0)
-        with col_rate:
-            default_voice_value_for_rate = get_voice_value(default_voice_label)
-            default_rate_index = 1 if is_fpt_voice_value(default_voice_value_for_rate) else 3
-            raw_default_rate_label = st.selectbox(
-                "Tốc độ mặc định",
-                options=list(RATE_OPTIONS.keys()),
-                index=default_rate_index,
-                help="Edge có thể thử +15%; FPT.AI sẽ tự đưa về Mặc định để tránh đọc nhanh/ngắt nhiều.",
-            )
-            default_rate_label = normalize_default_rate_for_provider(raw_default_rate_label, default_voice_value_for_rate)
-            if default_rate_label != raw_default_rate_label:
-                st.info("Đang chọn FPT.AI nên app tự dùng tốc độ Mặc định, không dùng +10/+15/+20 như Edge.")
-            auto_rate_enabled = st.checkbox("Tự động chỉnh tốc độ theo từng segment", value=True, help="Segment dài sẽ tự dùng +10%, +15% hoặc +20% với Edge. Với FPT.AI, hệ thống giữ tốc độ Mặc định để tránh đọc nhanh/ngắt nhiều.")
-            auto_fix_alignment_enabled = st.checkbox(
-                "Tự động auto-fix TTS dài trước khi xuất video",
-                value=True,
+        with tab_render:
+            st.markdown("#### Cấu hình lồng tiếng/video")
+            col_voice, col_rate = st.columns(2)
+            with col_voice:
+                default_voice_label = st.selectbox("Giọng mặc định", options=list(VOICE_OPTIONS.keys()), index=0)
+                voice_render_mode_label = st.selectbox("Cách dùng giọng khi render", options=list(VOICE_RENDER_MODE_OPTIONS.keys()), index=0)
+            with col_rate:
+                default_voice_value_for_rate = get_voice_value(default_voice_label)
+                default_rate_index = 1 if is_fpt_voice_value(default_voice_value_for_rate) else 3
+                raw_default_rate_label = st.selectbox(
+                    "Tốc độ mặc định",
+                    options=list(RATE_OPTIONS.keys()),
+                    index=default_rate_index,
+                    help="Edge có thể thử +15%; FPT.AI sẽ tự đưa về Mặc định để tránh đọc nhanh/ngắt nhiều.",
+                )
+                default_rate_label = normalize_default_rate_for_provider(raw_default_rate_label, default_voice_value_for_rate)
+                if default_rate_label != raw_default_rate_label:
+                    st.info("Đang chọn FPT.AI nên app tự dùng tốc độ Mặc định, không dùng +10/+15/+20 như Edge.")
+                auto_rate_enabled = st.checkbox("Tự động chỉnh tốc độ theo từng segment", value=True, help="Segment dài sẽ tự dùng +10%, +15% hoặc +20% với Edge. Với FPT.AI, hệ thống giữ tốc độ Mặc định để tránh đọc nhanh/ngắt nhiều.")
+                auto_fix_alignment_enabled = st.checkbox(
+                    "Tự động auto-fix TTS dài trước khi xuất video",
+                    value=True,
+                    help=(
+                        "Hệ thống sẽ render/TTS kiểm tra trước, đo lệch audio, "
+                        "tự tăng rate cho segment bị TTS dài hơn subtitle, rồi render lại video cuối. "
+                        "Người dùng chỉ cần bấm render một lần."
+                    ),
+                )
+
+            st.markdown("#### Chế độ render video")
+            col_audio_mode, col_original_volume = st.columns(2)
+            with col_audio_mode:
+                audio_mode_label = st.selectbox("Chế độ xử lý âm thanh", options=list(AUDIO_MODE_OPTIONS.keys()), index=0)
+            selected_audio_mode = AUDIO_MODE_OPTIONS[audio_mode_label]
+            with col_original_volume:
+                original_volume_db = st.slider("Âm lượng audio gốc khi trộn", min_value=-35, max_value=-6, value=-18, step=1)
+
+            if selected_audio_mode == "subtitle_only":
+                burn_subtitle = True
+                st.info("Mode này giữ nguyên audio gốc và chỉ chèn phụ đề tiếng Việt vào video. Hệ thống sẽ không tạo TTS.")
+            else:
+                burn_subtitle = st.checkbox("Chèn phụ đề tiếng Việt trực tiếp vào video", value=False)
+
+            subtitle_style = None
+            subtitle_max_chars_per_line = 42
+            if burn_subtitle:
+                with st.expander("🎨 Tùy chỉnh style phụ đề", expanded=True):
+                    col_font, col_size, col_outline, col_margin = st.columns(4)
+                    subtitle_font = col_font.selectbox("Font", options=FONT_OPTIONS, index=0)
+                    subtitle_font_size = col_size.slider("Cỡ chữ", min_value=16, max_value=48, value=26, step=1)
+                    subtitle_outline = col_outline.slider("Độ dày viền", min_value=0, max_value=5, value=2, step=1)
+                    subtitle_margin_v = col_margin.slider("Khoảng cách đáy", min_value=10, max_value=120, value=45, step=5)
+                    subtitle_max_chars_per_line = st.slider("Số ký tự tối đa mỗi dòng phụ đề", min_value=24, max_value=60, value=42, step=1)
+                    subtitle_style = {
+                        "font_name": subtitle_font,
+                        "font_size": int(subtitle_font_size),
+                        "outline": int(subtitle_outline),
+                        "shadow": 1,
+                        "margin_v": int(subtitle_margin_v),
+                        "alignment": 2,
+                        "primary_colour": "&H00FFFFFF",
+                        "outline_colour": "&H00000000",
+                    }
+
+            clear_cache = st.checkbox(
+                "Tạo lại toàn bộ TTS từ đầu",
+                value=False,
                 help=(
-                    "Hệ thống sẽ render/TTS kiểm tra trước, đo lệch audio, "
-                    "tự tăng rate cho segment bị TTS dài hơn subtitle, rồi render lại video cuối. "
-                    "Người dùng chỉ cần bấm render một lần."
+                    "Bình thường hãy để TẮT để dùng lại cache TTS cũ, render nhanh hơn rất nhiều. "
+                    "Chỉ BẬT khi bạn đã sửa text/voice/rate và muốn xóa toàn bộ audio cũ. "
+                    "Nếu dùng FPT.AI thì không nên bật khi render thử, vì FPT tạo giọng khá chậm."
                 ),
             )
+            st.warning("Khi render, hệ thống sẽ dùng bản dịch/segment/voice/rate hiện tại. Xem tab Quality check trước nếu muốn demo mượt.")
+            qdf_before_render = quality_check_dataframe(st.session_state["editor_df"])
+            heavy_count = int((qdf_before_render["level"] == "Nặng").sum()) if not qdf_before_render.empty else 0
+            warning_count = int((qdf_before_render["level"] == "Cảnh báo").sum()) if not qdf_before_render.empty else 0
 
-        st.markdown("#### Chế độ render video")
-        col_audio_mode, col_original_volume = st.columns(2)
-        with col_audio_mode:
-            audio_mode_label = st.selectbox("Chế độ xử lý âm thanh", options=list(AUDIO_MODE_OPTIONS.keys()), index=0)
-        selected_audio_mode = AUDIO_MODE_OPTIONS[audio_mode_label]
-        with col_original_volume:
-            original_volume_db = st.slider("Âm lượng audio gốc khi trộn", min_value=-35, max_value=-6, value=-18, step=1)
+            allow_render_with_warnings = st.checkbox(
+                "Vẫn render dù còn lỗi/cảnh báo",
+                value=False,
+            )
 
-        if selected_audio_mode == "subtitle_only":
-            burn_subtitle = True
-            st.info("Mode này giữ nguyên audio gốc và chỉ chèn phụ đề tiếng Việt vào video. Hệ thống sẽ không tạo TTS.")
-        else:
-            burn_subtitle = st.checkbox("Chèn phụ đề tiếng Việt trực tiếp vào video", value=False)
-
-        subtitle_style = None
-        subtitle_max_chars_per_line = 42
-        if burn_subtitle:
-            with st.expander("🎨 Tùy chỉnh style phụ đề", expanded=True):
-                col_font, col_size, col_outline, col_margin = st.columns(4)
-                subtitle_font = col_font.selectbox("Font", options=FONT_OPTIONS, index=0)
-                subtitle_font_size = col_size.slider("Cỡ chữ", min_value=16, max_value=48, value=26, step=1)
-                subtitle_outline = col_outline.slider("Độ dày viền", min_value=0, max_value=5, value=2, step=1)
-                subtitle_margin_v = col_margin.slider("Khoảng cách đáy", min_value=10, max_value=120, value=45, step=5)
-                subtitle_max_chars_per_line = st.slider("Số ký tự tối đa mỗi dòng phụ đề", min_value=24, max_value=60, value=42, step=1)
-                subtitle_style = {
-                    "font_name": subtitle_font,
-                    "font_size": int(subtitle_font_size),
-                    "outline": int(subtitle_outline),
-                    "shadow": 1,
-                    "margin_v": int(subtitle_margin_v),
-                    "alignment": 2,
-                    "primary_colour": "&H00FFFFFF",
-                    "outline_colour": "&H00000000",
-                }
-
-        clear_cache = st.checkbox(
-            "Tạo lại toàn bộ TTS từ đầu",
-            value=False,
-            help=(
-                "Bình thường hãy để TẮT để dùng lại cache TTS cũ, render nhanh hơn rất nhiều. "
-                "Chỉ BẬT khi bạn đã sửa text/voice/rate và muốn xóa toàn bộ audio cũ. "
-                "Nếu dùng FPT.AI thì không nên bật khi render thử, vì FPT tạo giọng khá chậm."
-            ),
-        )
-        st.warning("Khi render, hệ thống sẽ dùng bản dịch/segment/voice/rate hiện tại. Xem tab Quality check trước nếu muốn demo mượt.")
-        qdf_before_render = quality_check_dataframe(st.session_state["editor_df"])
-        heavy_count = int((qdf_before_render["level"] == "Nặng").sum()) if not qdf_before_render.empty else 0
-        warning_count = int((qdf_before_render["level"] == "Cảnh báo").sum()) if not qdf_before_render.empty else 0
-
-        allow_render_with_warnings = st.checkbox(
-            "Vẫn render dù còn lỗi/cảnh báo",
-            value=False,
-        )
-
-        col_save, col_render = st.columns(2)
-        if col_save.button("Lưu bản dịch đã chỉnh", width="stretch"):
-            try:
-                render_df_for_save = build_render_dataframe(
-                    st.session_state["editor_df"],
-                    default_voice_label,
-                    default_rate_label,
-                    VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
-                    auto_rate_enabled,
-                    build_role_voice_map(st.session_state.get("role_a_voice", "Nữ - HoaiMy"), st.session_state.get("role_b_voice", "Nam - NamMinh"), st.session_state.get("role_c_voice", "Nữ - HoaiMy")),
-                )
-                edited_path = save_edited_bilingual(bilingual_path, render_df_for_save)
-                st.session_state["edited_bilingual_path"] = edited_path
-                st.success(f"Đã lưu bản dịch đã chỉnh: {edited_path}")
-            except Exception as e:
-                st.error("Lỗi khi lưu bản dịch đã chỉnh.")
-                st.exception(e)
-
-        if col_render.button("Bước 2: Tạo video từ bản đã chỉnh", type="primary", width="stretch"):
-            if (heavy_count > 0 or warning_count > 0) and not allow_render_with_warnings:
-                st.warning(
-                    f"Còn {heavy_count} lỗi nặng và {warning_count} cảnh báo. "
-                    "Nên sửa hoặc tách segment trước khi render."
-                )
-                st.stop()
-            try:
-                role_voice_map_render = build_role_voice_map(st.session_state.get("role_a_voice", "Nữ - HoaiMy"), st.session_state.get("role_b_voice", "Nam - NamMinh"), st.session_state.get("role_c_voice", "Nữ - HoaiMy"))
-                render_df = build_render_dataframe(
-                    st.session_state["editor_df"],
-                    default_voice_label,
-                    default_rate_label,
-                    VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
-                    auto_rate_enabled,
-                    role_voice_map_render,
-                )
-                edited_path = save_edited_bilingual(bilingual_path, render_df)
-                st.session_state["edited_bilingual_path"] = edited_path
-                with st.spinner("Đang tạo video đầu ra..."):
-                    pipeline = get_pipeline()
-                    pipeline.tts_engine.voice = get_voice_value(default_voice_label)
-                    pipeline.tts_engine.rate = get_rate_value(
-                        normalize_default_rate_for_provider(default_rate_label, get_voice_value(default_voice_label))
+            col_save, col_render = st.columns(2)
+            if col_save.button("Lưu bản dịch đã chỉnh", width="stretch"):
+                try:
+                    render_df_for_save = build_render_dataframe(
+                        st.session_state["editor_df"],
+                        default_voice_label,
+                        default_rate_label,
+                        VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
+                        auto_rate_enabled,
+                        build_role_voice_map(st.session_state.get("role_a_voice", "Nữ - HoaiMy"), st.session_state.get("role_b_voice", "Nam - NamMinh"), st.session_state.get("role_c_voice", "Nữ - HoaiMy")),
                     )
-                    # =====================================================
-                    # Level 3B auto-fix trong 1 lần bấm render
-                    # Pass 1: render/TTS để đo duration audio
-                    # =====================================================
-                    render_result = pipeline.render_from_bilingual(
-                        edited_path,
-                        clear_tts_cache=clear_cache,
-                        audio_mode=selected_audio_mode,
-                        burn_subtitle=burn_subtitle,
-                        original_audio_volume_db=float(original_volume_db),
-                        subtitle_style=subtitle_style,
-                        subtitle_max_chars_per_line=subtitle_max_chars_per_line,
+                    edited_path = save_edited_bilingual(bilingual_path, render_df_for_save)
+                    st.session_state["edited_bilingual_path"] = edited_path
+                    st.success(f"Đã lưu bản dịch đã chỉnh: {edited_path}")
+                except Exception as e:
+                    st.error("Lỗi khi lưu bản dịch đã chỉnh.")
+                    st.exception(e)
+
+            if col_render.button("Bước 2: Tạo video từ bản đã chỉnh", type="primary", width="stretch"):
+                if (heavy_count > 0 or warning_count > 0) and not allow_render_with_warnings:
+                    st.warning(
+                        f"Còn {heavy_count} lỗi nặng và {warning_count} cảnh báo. "
+                        "Nên sửa hoặc tách segment trước khi render."
                     )
-
-                    auto_fix_changed_count = 0
-                    tts_segments_path = render_result.get("tts_segments_path")
-
-                    if selected_audio_mode != "subtitle_only" and tts_segments_path:
-                        alignment_report = build_tts_alignment_report(
-                            bilingual_path=edited_path,
-                            tts_root=PROJECT_ROOT / "data" / "tts_segments",
-                            output_dir=PROJECT_ROOT / "data" / "output",
-                            video_stem=video_stem,
-                            tts_segments_path=tts_segments_path,
+                    st.stop()
+                try:
+                    role_voice_map_render = build_role_voice_map(st.session_state.get("role_a_voice", "Nữ - HoaiMy"), st.session_state.get("role_b_voice", "Nam - NamMinh"), st.session_state.get("role_c_voice", "Nữ - HoaiMy"))
+                    render_df = build_render_dataframe(
+                        st.session_state["editor_df"],
+                        default_voice_label,
+                        default_rate_label,
+                        VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
+                        auto_rate_enabled,
+                        role_voice_map_render,
+                    )
+                    edited_path = save_edited_bilingual(bilingual_path, render_df)
+                    st.session_state["edited_bilingual_path"] = edited_path
+                    with st.spinner("Đang tạo video đầu ra..."):
+                        pipeline = get_pipeline()
+                        pipeline.tts_engine.voice = get_voice_value(default_voice_label)
+                        pipeline.tts_engine.rate = get_rate_value(
+                            normalize_default_rate_for_provider(default_rate_label, get_voice_value(default_voice_label))
                         )
-                    else:
-                        alignment_report = {
-                            "summary": {},
-                            "report_json_path": None,
-                            "report_csv_path": None,
-                            "rows": [],
-                        }
-
-                    auto_fix_enabled_for_this_render = (
-                        auto_fix_alignment_enabled
-                        and selected_audio_mode != "subtitle_only"
-                        and bool(tts_segments_path)
-                    )
-
-                    # =====================================================
-                    # Nếu bật auto-fix:
-                    # - đọc alignment report
-                    # - tự tăng rate cho segment TTS dài hơn subtitle
-                    # - lưu lại bilingual edited
-                    # - render lại lần 2 để xuất video cuối
-                    # =====================================================
-                    if auto_fix_enabled_for_this_render:
-                        auto_fix_changed_count = apply_alignment_rate_fixes_from_report(
-                            alignment_report_json_path=alignment_report["report_json_path"],
-                            min_positive_offset_sec=0.25,
+                        # =====================================================
+                        # Level 3B auto-fix trong 1 lần bấm render
+                        # Pass 1: render/TTS để đo duration audio
+                        # =====================================================
+                        render_result = pipeline.render_from_bilingual(
+                            edited_path,
+                            clear_tts_cache=clear_cache,
+                            audio_mode=selected_audio_mode,
+                            burn_subtitle=burn_subtitle,
+                            original_audio_volume_db=float(original_volume_db),
+                            subtitle_style=subtitle_style,
+                            subtitle_max_chars_per_line=subtitle_max_chars_per_line,
                         )
 
-                        if auto_fix_changed_count > 0:
-                            print(
-                                f"[ALIGN][AUTO_FIX] Applied rate fix for "
-                                f"{auto_fix_changed_count} segment(s). Re-rendering final video..."
-                            )
+                        auto_fix_changed_count = 0
+                        tts_segments_path = render_result.get("tts_segments_path")
 
-                            # Build lại dataframe sau khi rate đã được auto-fix
-                            render_df = build_render_dataframe(
-                                st.session_state["editor_df"],
-                                default_voice_label,
-                                default_rate_label,
-                                VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
-                                auto_rate_enabled,
-                                role_voice_map_render,
-                            )
-
-                            # Lưu lại bilingual đã fix rate
-                            edited_path = save_edited_bilingual(bilingual_path, render_df)
-                            st.session_state["edited_bilingual_path"] = edited_path
-
-                            # Pass 2: render lại video cuối với rate mới
-                            # Bắt buộc clear_tts_cache=True để audio được tạo lại theo rate mới
-                            render_result = pipeline.render_from_bilingual(
-                                edited_path,
-                                clear_tts_cache=True,
-                                audio_mode=selected_audio_mode,
-                                burn_subtitle=burn_subtitle,
-                                original_audio_volume_db=float(original_volume_db),
-                                subtitle_style=subtitle_style,
-                                subtitle_max_chars_per_line=subtitle_max_chars_per_line,
-                            )
-
-                            # Tạo lại alignment report cuối cùng
+                        if selected_audio_mode != "subtitle_only" and tts_segments_path:
                             alignment_report = build_tts_alignment_report(
                                 bilingual_path=edited_path,
                                 tts_root=PROJECT_ROOT / "data" / "tts_segments",
                                 output_dir=PROJECT_ROOT / "data" / "output",
                                 video_stem=video_stem,
-                                tts_segments_path=render_result.get("tts_segments_path"),
+                                tts_segments_path=tts_segments_path,
+                            )
+                        else:
+                            alignment_report = {
+                                "summary": {},
+                                "report_json_path": None,
+                                "report_csv_path": None,
+                                "rows": [],
+                            }
+
+                        auto_fix_enabled_for_this_render = (
+                            auto_fix_alignment_enabled
+                            and selected_audio_mode != "subtitle_only"
+                            and bool(tts_segments_path)
+                        )
+
+                        # =====================================================
+                        # Nếu bật auto-fix:
+                        # - đọc alignment report
+                        # - tự tăng rate cho segment TTS dài hơn subtitle
+                        # - lưu lại bilingual edited
+                        # - render lại lần 2 để xuất video cuối
+                        # =====================================================
+                        if auto_fix_enabled_for_this_render:
+                            auto_fix_changed_count = apply_alignment_rate_fixes_from_report(
+                                alignment_report_json_path=alignment_report["report_json_path"],
+                                min_positive_offset_sec=0.25,
                             )
 
-                    # Gắn alignment info vào render_result cuối
-                    render_result["tts_alignment_summary"] = alignment_report["summary"]
-                    render_result["tts_alignment_report_json_path"] = alignment_report["report_json_path"]
-                    render_result["tts_alignment_report_csv_path"] = alignment_report["report_csv_path"]
+                            if auto_fix_changed_count > 0:
+                                print(
+                                    f"[ALIGN][AUTO_FIX] Applied rate fix for "
+                                    f"{auto_fix_changed_count} segment(s). Re-rendering final video..."
+                                )
 
-                    # Level 3B metadata
-                    render_result["auto_fix_alignment_enabled"] = bool(auto_fix_enabled_for_this_render)
-                    render_result["auto_fix_alignment_changed_count"] = int(auto_fix_changed_count)
-                    render_result["selected_voice_label"] = default_voice_label
-                    render_result["selected_voice"] = get_voice_value(default_voice_label)
-                    render_result["selected_rate"] = get_rate_value(default_rate_label)
-                    render_result["voice_render_mode"] = VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label]
-                    render_result["auto_rate_enabled"] = auto_rate_enabled
-                    render_result["selected_audio_mode"] = selected_audio_mode
-                    render_result["selected_burn_subtitle"] = burn_subtitle
-                    render_result["selected_original_volume_db"] = float(original_volume_db)
-                    render_result["selected_subtitle_style"] = subtitle_style
-                    render_result["selected_subtitle_max_chars_per_line"] = subtitle_max_chars_per_line
-                    report_paths = create_demo_report(
-                        render_result,
-                        render_df,
-                        quality_check_dataframe(render_df),
-                        st.session_state.get("selected_domain", "N/A"),
-                        st.session_state.get("runtime_replacements_count", 0),
+                                # Build lại dataframe sau khi rate đã được auto-fix
+                                render_df = build_render_dataframe(
+                                    st.session_state["editor_df"],
+                                    default_voice_label,
+                                    default_rate_label,
+                                    VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label],
+                                    auto_rate_enabled,
+                                    role_voice_map_render,
+                                )
+
+                                # Lưu lại bilingual đã fix rate
+                                edited_path = save_edited_bilingual(bilingual_path, render_df)
+                                st.session_state["edited_bilingual_path"] = edited_path
+
+                                # Pass 2: render lại video cuối với rate mới
+                                # Bắt buộc clear_tts_cache=True để audio được tạo lại theo rate mới
+                                render_result = pipeline.render_from_bilingual(
+                                    edited_path,
+                                    clear_tts_cache=True,
+                                    audio_mode=selected_audio_mode,
+                                    burn_subtitle=burn_subtitle,
+                                    original_audio_volume_db=float(original_volume_db),
+                                    subtitle_style=subtitle_style,
+                                    subtitle_max_chars_per_line=subtitle_max_chars_per_line,
+                                )
+
+                                # Tạo lại alignment report cuối cùng
+                                alignment_report = build_tts_alignment_report(
+                                    bilingual_path=edited_path,
+                                    tts_root=PROJECT_ROOT / "data" / "tts_segments",
+                                    output_dir=PROJECT_ROOT / "data" / "output",
+                                    video_stem=video_stem,
+                                    tts_segments_path=render_result.get("tts_segments_path"),
+                                )
+
+                        # Gắn alignment info vào render_result cuối
+                        render_result["tts_alignment_summary"] = alignment_report["summary"]
+                        render_result["tts_alignment_report_json_path"] = alignment_report["report_json_path"]
+                        render_result["tts_alignment_report_csv_path"] = alignment_report["report_csv_path"]
+
+                        # Level 3B metadata
+                        render_result["auto_fix_alignment_enabled"] = bool(auto_fix_enabled_for_this_render)
+                        render_result["auto_fix_alignment_changed_count"] = int(auto_fix_changed_count)
+                        render_result["selected_voice_label"] = default_voice_label
+                        render_result["selected_voice"] = get_voice_value(default_voice_label)
+                        render_result["selected_rate"] = get_rate_value(default_rate_label)
+                        render_result["voice_render_mode"] = VOICE_RENDER_MODE_OPTIONS[voice_render_mode_label]
+                        render_result["auto_rate_enabled"] = auto_rate_enabled
+                        render_result["selected_audio_mode"] = selected_audio_mode
+                        render_result["selected_burn_subtitle"] = burn_subtitle
+                        render_result["selected_original_volume_db"] = float(original_volume_db)
+                        render_result["selected_subtitle_style"] = subtitle_style
+                        render_result["selected_subtitle_max_chars_per_line"] = subtitle_max_chars_per_line
+                        report_paths = create_demo_report(
+                            render_result,
+                            render_df,
+                            quality_check_dataframe(render_df),
+                            st.session_state.get("selected_domain", "N/A"),
+                            st.session_state.get("runtime_replacements_count", 0),
+                        )
+                        render_result.update(report_paths)
+                        st.session_state["render_result"] = render_result
+                        st.session_state["editor_df"] = render_df
+                    st.success("Đã tạo xong video đầu ra và report demo.")
+                    st.rerun()
+                except Exception as e:
+                    st.error("Lỗi ở bước tạo video.")
+                    st.exception(e)
+
+    # Output
+    if "render_result" in st.session_state:
+        result = st.session_state["render_result"]
+        st.divider()
+        st.subheader("3. Kết quả đầu ra")
+        col_info1, col_info2, col_info3, col_info4 = st.columns(4)
+        col_info1.metric("Segments", result.get("segments_count", "-"))
+        col_info2.metric("Voice mặc định", result.get("selected_voice_label", get_voice_label(result.get("selected_voice"))))
+        col_info3.metric("Rate", result.get("selected_rate", "-"))
+        col_info4.metric("Audio mode", result.get("selected_audio_mode", result.get("audio_mode", "-")))
+        alignment_summary = result.get("tts_alignment_summary")
+
+        if alignment_summary:
+            st.markdown("### Level 3A - Kiểm tra đồng bộ TTS/audio")
+
+            a1, a2, a3, a4, a5 = st.columns(5)
+            a1.metric("OK", alignment_summary.get("ok_count", 0))
+            a2.metric("Lệch nhẹ", alignment_summary.get("light_offset_count", 0))
+            a3.metric("Lệch nặng", alignment_summary.get("heavy_offset_count", 0))
+            a4.metric("Thiếu audio", alignment_summary.get("missing_audio_count", 0))
+            a5.metric("Max offset", f"{alignment_summary.get('max_abs_offset_sec', 0)}s")
+
+            auto_fix_changed = int(result.get("auto_fix_alignment_changed_count", 0) or 0)
+            auto_fix_enabled = bool(result.get("auto_fix_alignment_enabled", False))
+
+            if auto_fix_enabled:
+                if auto_fix_changed > 0:
+                    st.success(
+                        f"Level 3B đã tự auto-fix rate cho {auto_fix_changed} segment "
+                        "trong quá trình render."
                     )
-                    render_result.update(report_paths)
-                    st.session_state["render_result"] = render_result
-                    st.session_state["editor_df"] = render_df
-                st.success("Đã tạo xong video đầu ra và report demo.")
-                st.rerun()
-            except Exception as e:
-                st.error("Lỗi ở bước tạo video.")
-                st.exception(e)
+                else:
+                    st.info(
+                        "Level 3B đã được bật, nhưng không có segment nào cần auto-fix rate "
+                        "hoặc các segment đã ở rate phù hợp."
+                    )
 
-# Output
-if "render_result" in st.session_state:
-    result = st.session_state["render_result"]
-    st.divider()
-    st.subheader("3. Kết quả đầu ra")
-    col_info1, col_info2, col_info3, col_info4 = st.columns(4)
-    col_info1.metric("Segments", result.get("segments_count", "-"))
-    col_info2.metric("Voice mặc định", result.get("selected_voice_label", get_voice_label(result.get("selected_voice"))))
-    col_info3.metric("Rate", result.get("selected_rate", "-"))
-    col_info4.metric("Audio mode", result.get("selected_audio_mode", result.get("audio_mode", "-")))
-    alignment_summary = result.get("tts_alignment_summary")
-
-    if alignment_summary:
-        st.markdown("### Level 3A - Kiểm tra đồng bộ TTS/audio")
-
-        a1, a2, a3, a4, a5 = st.columns(5)
-        a1.metric("OK", alignment_summary.get("ok_count", 0))
-        a2.metric("Lệch nhẹ", alignment_summary.get("light_offset_count", 0))
-        a3.metric("Lệch nặng", alignment_summary.get("heavy_offset_count", 0))
-        a4.metric("Thiếu audio", alignment_summary.get("missing_audio_count", 0))
-        a5.metric("Max offset", f"{alignment_summary.get('max_abs_offset_sec', 0)}s")
-
-        auto_fix_changed = int(result.get("auto_fix_alignment_changed_count", 0) or 0)
-        auto_fix_enabled = bool(result.get("auto_fix_alignment_enabled", False))
-
-        if auto_fix_enabled:
-            if auto_fix_changed > 0:
-                st.success(
-                    f"Level 3B đã tự auto-fix rate cho {auto_fix_changed} segment "
-                    "trong quá trình render."
-                )
+            if alignment_summary.get("heavy_offset_count", 0) > 0:
+                st.warning("Có segment lệch TTS/audio nặng. Nên kiểm tra file alignment CSV trước khi demo.")
+            elif alignment_summary.get("light_offset_count", 0) > 0:
+                st.info("Có một số segment lệch nhẹ. Video vẫn có thể dùng được, nhưng nên kiểm tra thêm.")
             else:
-                st.info(
-                    "Level 3B đã được bật, nhưng không có segment nào cần auto-fix rate "
-                    "hoặc các segment đã ở rate phù hợp."
-                )
-
-        if alignment_summary.get("heavy_offset_count", 0) > 0:
-            st.warning("Có segment lệch TTS/audio nặng. Nên kiểm tra file alignment CSV trước khi demo.")
-        elif alignment_summary.get("light_offset_count", 0) > 0:
-            st.info("Có một số segment lệch nhẹ. Video vẫn có thể dùng được, nhưng nên kiểm tra thêm.")
-        else:
-            st.success("Đồng bộ TTS/audio ổn. Không phát hiện lệch đáng kể.")
+                st.success("Đồng bộ TTS/audio ổn. Không phát hiện lệch đáng kể.")
 
 
 
-    st.markdown("### Video đầu ra")
-    st.video(result["output_video_path"])
+        st.markdown("### Video đầu ra")
+        st.video(result["output_video_path"])
 
-    st.markdown("### File đầu ra")
+        st.markdown("### File đầu ra")
 
-    col_video, col_srt, col_json, col_report_json, col_report_html, col_align_json, col_align_csv = st.columns(7)
+        col_video, col_srt, col_json, col_report_json, col_report_html, col_align_json, col_align_csv = st.columns(7)
 
-    with col_video:
-        show_download_button(result.get("output_video_path"), "Tải video", "video/mp4")
+        with col_video:
+            show_download_button(result.get("output_video_path"), "Tải video", "video/mp4")
 
-    with col_srt:
-        show_download_button(result.get("output_subtitle_path"), "Tải .srt", "text/plain")
+        with col_srt:
+            show_download_button(result.get("output_subtitle_path"), "Tải .srt", "text/plain")
 
-    with col_json:
-        show_download_button(result.get("bilingual_transcript_path"), "Tải transcript JSON", "application/json")
+        with col_json:
+            show_download_button(result.get("bilingual_transcript_path"), "Tải transcript JSON", "application/json")
 
-    with col_report_json:
-        show_download_button(result.get("report_json_path"), "Tải report JSON", "application/json")
+        with col_report_json:
+            show_download_button(result.get("report_json_path"), "Tải report JSON", "application/json")
 
-    with col_report_html:
-        show_download_button(result.get("report_html_path"), "Tải report HTML", "text/html")
+        with col_report_html:
+            show_download_button(result.get("report_html_path"), "Tải report HTML", "text/html")
 
-    with col_align_json:
-        show_download_button(
-            result.get("tts_alignment_report_json_path"),
-            "Tải align JSON",
-            "application/json",
-        )
+        with col_align_json:
+            show_download_button(
+                result.get("tts_alignment_report_json_path"),
+                "Tải align JSON",
+                "application/json",
+            )
 
-    with col_align_csv:
-        show_download_button(
-            result.get("tts_alignment_report_csv_path"),
-            "Tải align CSV",
-            "text/csv",
-        )
+        with col_align_csv:
+            show_download_button(
+                result.get("tts_alignment_report_csv_path"),
+                "Tải align CSV",
+                "text/csv",
+            )
 
-    with st.expander("Thông tin pipeline"):
-        st.json(result)        
+        with st.expander("Thông tin pipeline"):
+            st.json(result)        
                       
+
+with batch_tab:
+    run_batch_process_ui()  
+        

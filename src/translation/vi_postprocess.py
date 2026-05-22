@@ -15,17 +15,38 @@ _CONTINUATION_START_RE = re.compile(
 )
 _TERMINAL_RE = re.compile(r"[.!?…]+$")
 
+def _normalize_decimal_punctuation(text: str) -> str:
+    """Giữ số thập phân kiểu Việt Nam gọn để subtitle và TTS không đọc sai.
+
+    Ví dụ Gemini đôi khi trả về `1, 5%`. Hàm cleanup cũ lại thêm dấu cách
+    sau dấu phẩy, khiến Edge đọc thành `một năm phần trăm` hoặc `một - năm phần trăm`.
+    """
+    text = str(text or "")
+    # 1, 5% / 1 ,5% / 1. 5% -> 1,5% / 1.5%
+    text = re.sub(r"(?<=\d)\s*([,.])\s*(?=\d+\s*%)", r"\1", text)
+    # Các số thập phân thông thường: 1, 5 hoặc 1. 5 -> 1,5 / 1.5
+    text = re.sub(r"(?<=\d)\s*([,.])\s*(?=\d)", r"\1", text)
+    return text
 
 def _basic_cleanup(text: str) -> str:
     text = (text or "").strip()
     text = text.replace("\u200b", " ").replace("\xa0", " ")
     text = re.sub(r"\s+", " ", text).strip()
+    text = _normalize_decimal_punctuation(text)
+    # Một số bản dịch giữ nguyên idiom tiếng Anh; đổi sang cách đọc Việt Nam an toàn.
+    text = re.sub(r"\bone\s+and\s+a\s+half\s+percent\b", "một phẩy năm phần trăm", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+([,.;:!?…])", r"\1", text)
     text = re.sub(r"([,;:])(?=\S)", r"\1 ", text)
+    text = _normalize_decimal_punctuation(text)
     text = re.sub(r"\.\s*\.\s*\.\s*", "… ", text)
     text = re.sub(r"\s+", " ", text).strip()
+    text = _normalize_decimal_punctuation(text)
+    # Tránh TTS/translation xưng "anh/chị" máy móc trong các video phổ thông.
+    text = re.sub(r"\bAnh\s*/\s*chị\b", "Bạn", text)
+    text = re.sub(r"\bAnh\s+chị\b", "Bạn", text)
+    text = re.sub(r"\banh\s*/\s*chị\b", "bạn", text, flags=re.IGNORECASE)
+    text = re.sub(r"\banh\s+chị\b", "bạn", text, flags=re.IGNORECASE)
     return text
-
 
 def _should_force_final_punctuation(text: str, source_text: str | None = None) -> bool:
     if not text or re.search(r"[.!?…]$", text):
@@ -39,7 +60,6 @@ def _should_force_final_punctuation(text: str, source_text: str | None = None) -
         if src and not re.search(r"[.!?…]$", src):
             return False
     return True
-
 
 def postprocess_vi_text(
     text: str,
@@ -60,7 +80,6 @@ def postprocess_vi_text(
     if force_terminal and _should_force_final_punctuation(text, source_text):
         text += "."
     return text
-
 
 def postprocess_vi_segments(
     segments: Iterable[dict],
@@ -189,7 +208,6 @@ class VietnamesePostProcessor:
 
     def postprocess_segments(self, segments):
         return self.process_segments(segments)
-
 
 def build_vi_postprocessor(config=None, replacements=None, enabled: bool = True, **kwargs):
     """
