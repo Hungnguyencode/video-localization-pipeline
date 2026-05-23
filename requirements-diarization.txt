@@ -1,0 +1,7 @@
+# Optional Phase 3 diarization dependencies.
+# Install only when you want real pyannote diarization.
+# Recommended Windows RTX 2050 flow:
+#   1) Install PyTorch CUDA from the official PyTorch command shown on pytorch.org
+#   2) Then run: pip install -r requirements-diarization.txt
+pyannote.audio>=3.1,<4.0
+huggingface_hub>=0.23,<1.0

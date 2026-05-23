@@ -12,6 +12,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
 
+from src.speaker.speaker_suggestion import ROLE_A, ROLE_B, apply_speaker_decisions, suggest_speakers, suggested_b_ranges
+from src.speaker.diarization import DiarizationConfig, diarize_and_assign_rows, replace_bilingual_segments
+
 PipelineFactory = Callable[[], Any]
 ProgressCallback = Callable[[int, int, "BatchItemResult"], None]
 
@@ -368,66 +371,108 @@ def _apply_batch_voice_and_rate(
 
     voice_a_value = _resolve_voice_value(voice_a_label, EDGE_HOAI_MY_LABEL)
     voice_b_value = _resolve_voice_value(voice_b_label, EDGE_NAM_MINH_LABEL)
+    voice_a_label = _resolve_voice_label(voice_a_label)
+    voice_b_label = _resolve_voice_label(voice_b_label)
     b_ids = _parse_segment_ranges(speaker_b_ranges)
+
+    # Phase 2.6: always attach rule-based speaker suggestions to preview rows.
+    # This is local logic only, not a Gemini/ASR call.
+    suggested_segments = suggest_speakers(segments)
+    suggested_range_text = suggested_b_ranges(suggested_segments)
+    speaker_mode = str(speaker_mode or "single")
+    if speaker_mode in {"smart", "smart_speaker", "smart_confirmed"}:
+        speaker_mode = "smart_confirm"
 
     assigned_a = 0
     assigned_b = 0
     kept = 0
 
-    for idx, seg in enumerate(segments, start=1):
-        seg_id = _segment_id(seg, idx)
-
-        if speaker_mode in {"keep_default", "keep"}:
-            # Vẫn chống việc full-auto Edge bị dính FPT mặc định từ JSON cũ.
-            old_voice = str(seg.get("voice") or seg.get("tts_voice") or "").strip()
-            old_label = str(seg.get("voice_label") or "").strip()
-            old_is_fpt = _is_fpt_voice_value(old_voice) or _is_fpt_voice_value(old_label)
-            if mode == "full_auto_edge" and old_is_fpt:
-                voice_value = voice_a_value
-                voice_label = _resolve_voice_label(voice_a_label)
-                seg["voice"] = voice_value
-                seg["tts_voice"] = voice_value
-                seg["voice_label"] = voice_label
-                seg["speaker_role"] = "Batch Edge"
-                assigned_a += 1
-            elif not old_voice:
-                voice_value = voice_a_value
-                voice_label = _resolve_voice_label(voice_a_label)
-                seg["voice"] = voice_value
-                seg["tts_voice"] = voice_value
-                seg["voice_label"] = voice_label
-                seg["speaker_role"] = "Batch default"
-                assigned_a += 1
-            else:
-                voice_value = old_voice
-                kept += 1
-        elif speaker_mode in {"two_simple", "two", "two_speaker"}:
-            # Có nhập range B thì dùng range; nếu để trống thì dùng rule đơn giản chẵn/lẻ.
-            is_b = (seg_id in b_ids) if b_ids else (seg_id % 2 == 0)
-            if is_b:
-                voice_value = voice_b_value
-                voice_label = _resolve_voice_label(voice_b_label)
-                seg["speaker_role"] = "Speaker B"
+    if speaker_mode == "smart_confirm":
+        decided = apply_speaker_decisions(
+            segments,
+            voice_a_label=voice_a_label,
+            voice_a_value=voice_a_value,
+            voice_b_label=voice_b_label,
+            voice_b_value=voice_b_value,
+            speaker_b_ranges=speaker_b_ranges,
+            use_suggestion_when_ranges_empty=True,
+        )
+        segments[:] = decided
+        for seg in segments:
+            if "Speaker B" in str(seg.get("speaker_role") or seg.get("final_speaker") or "") or "Khách" in str(seg.get("speaker_role") or ""):
                 assigned_b += 1
             else:
-                voice_value = voice_a_value
-                voice_label = _resolve_voice_label(voice_a_label)
-                seg["speaker_role"] = "Speaker A"
                 assigned_a += 1
-            seg["voice"] = voice_value
-            seg["tts_voice"] = voice_value
-            seg["voice_label"] = voice_label
-            seg["voice_manual"] = True
-        else:
-            voice_value = voice_a_value
-            voice_label = _resolve_voice_label(voice_a_label)
-            seg["voice"] = voice_value
-            seg["tts_voice"] = voice_value
-            seg["voice_label"] = voice_label
-            seg["speaker_role"] = "Một người nói"
-            seg["voice_manual"] = True
-            assigned_a += 1
+    else:
+        for idx, seg in enumerate(segments, start=1):
+            suggestion = suggested_segments[idx - 1] if idx - 1 < len(suggested_segments) else {}
+            seg["suggested_speaker"] = suggestion.get("suggested_speaker", "")
+            seg["speaker_confidence"] = suggestion.get("speaker_confidence", "")
+            seg["speaker_reason"] = suggestion.get("speaker_reason", "")
+            seg["final_speaker"] = seg.get("speaker_role") or ""
+            seg["speaker_locked"] = False
 
+            seg_id = _segment_id(seg, idx)
+
+            if speaker_mode in {"keep_default", "keep"}:
+                # Vẫn chống việc full-auto Edge bị dính FPT mặc định từ JSON cũ.
+                old_voice = str(seg.get("voice") or seg.get("tts_voice") or "").strip()
+                old_label = str(seg.get("voice_label") or "").strip()
+                old_is_fpt = _is_fpt_voice_value(old_voice) or _is_fpt_voice_value(old_label)
+                if mode == "full_auto_edge" and old_is_fpt:
+                    voice_value = voice_a_value
+                    voice_label = voice_a_label
+                    seg["voice"] = voice_value
+                    seg["tts_voice"] = voice_value
+                    seg["voice_label"] = voice_label
+                    seg["speaker_role"] = "Batch Edge"
+                    seg["final_speaker"] = seg["speaker_role"]
+                    assigned_a += 1
+                elif not old_voice:
+                    voice_value = voice_a_value
+                    voice_label = voice_a_label
+                    seg["voice"] = voice_value
+                    seg["tts_voice"] = voice_value
+                    seg["voice_label"] = voice_label
+                    seg["speaker_role"] = "Batch default"
+                    seg["final_speaker"] = seg["speaker_role"]
+                    assigned_a += 1
+                else:
+                    voice_value = old_voice
+                    kept += 1
+            elif speaker_mode in {"two_simple", "two", "two_speaker"}:
+                # Có nhập range B thì dùng range; nếu để trống thì dùng rule đơn giản chẵn/lẻ.
+                is_b = (seg_id in b_ids) if b_ids else (seg_id % 2 == 0)
+                seg["speaker_locked"] = bool(b_ids)
+                if is_b:
+                    voice_value = voice_b_value
+                    voice_label = voice_b_label
+                    seg["speaker_role"] = ROLE_B
+                    seg["final_speaker"] = ROLE_B
+                    assigned_b += 1
+                else:
+                    voice_value = voice_a_value
+                    voice_label = voice_a_label
+                    seg["speaker_role"] = ROLE_A
+                    seg["final_speaker"] = ROLE_A
+                    assigned_a += 1
+                seg["voice"] = voice_value
+                seg["tts_voice"] = voice_value
+                seg["voice_label"] = voice_label
+                seg["voice_manual"] = True
+            else:
+                voice_value = voice_a_value
+                voice_label = voice_a_label
+                seg["voice"] = voice_value
+                seg["tts_voice"] = voice_value
+                seg["voice_label"] = voice_label
+                seg["speaker_role"] = "Một người nói"
+                seg["final_speaker"] = "Một người nói"
+                seg["voice_manual"] = True
+                assigned_a += 1
+
+    for seg in segments:
+        # Keep the pipeline's previous rate-fitting behavior unchanged.
         text = _get_segment_text(seg)
         duration = _safe_float(seg.get("duration"), _safe_float(seg.get("end"), 0) - _safe_float(seg.get("start"), 0))
         rate = _auto_rate_for_segment(text, duration, default_rate, str(seg.get("voice") or voice_a_value)) if auto_rate else default_rate
@@ -443,6 +488,7 @@ def _apply_batch_voice_and_rate(
         "voice_b_label": voice_b_label,
         "voice_b_value": voice_b_value,
         "speaker_b_ranges": speaker_b_ranges or "",
+        "suggested_speaker_b_ranges": suggested_range_text,
         "assigned_a": assigned_a,
         "assigned_b": assigned_b,
         "kept": kept,
@@ -554,11 +600,15 @@ def _collect_segment_preview_rows(
         duration = max(0.0, end - start)
         rows.append(
             {
-                "#": idx,
+                "id": idx,
                 "start": round(start, 3),
                 "end": round(end, 3),
                 "duration": round(duration, 3),
-                "speaker": _preview_text(seg, ("speaker_role", "speaker", "role")),
+                "speaker_role": _preview_text(seg, ("speaker_role", "final_speaker", "speaker", "role")),
+                "suggested_speaker": _preview_text(seg, ("suggested_speaker",)),
+                "speaker_confidence": seg.get("speaker_confidence", ""),
+                "speaker_reason": _preview_text(seg, ("speaker_reason",)),
+                "speaker_locked": bool(seg.get("speaker_locked", False)),
                 "voice_label": _preview_text(seg, ("voice_label", "voice", "tts_voice")),
                 "rate": _preview_text(seg, ("rate", "tts_rate", "speed")),
                 "source_text": _preview_text(seg, ("source_text", "en_text", "original_text", "text")),
@@ -592,7 +642,11 @@ def _write_segment_preview_files(
     csv_path = out_dir / "segment_preview.csv"
     json_path.write_text(json.dumps(_to_jsonable(payload), ensure_ascii=False, indent=2), encoding="utf-8")
 
-    fieldnames = ["#", "start", "end", "duration", "speaker", "voice_label", "rate", "source_text", "vi_text"]
+    fieldnames = [
+        "id", "start", "end", "duration", "speaker_role", "suggested_speaker",
+        "speaker_confidence", "speaker_reason", "speaker_locked", "voice_label", "rate",
+        "source_text", "vi_text",
+    ]
     with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -629,6 +683,7 @@ class BatchItemResult:
     preview_csv_path: str = ""
     preview_total_segments: int = 0
     preview_rows: List[Dict[str, Any]] = field(default_factory=list)
+    suggested_speaker_b_ranges: str = ""
     final_video_path: str = ""
     segment_count_before: int = 0
     segment_count_after: int = 0
@@ -731,7 +786,7 @@ class BatchProcessor:
         # Full-auto batch config
         default_voice_label: str = EDGE_HOAI_MY_LABEL,
         speaker_b_voice_label: str = EDGE_NAM_MINH_LABEL,
-        speaker_mode: str = "single",
+        speaker_mode: str = "smart_confirm",
         speaker_b_ranges: str | None = None,
         default_rate: str = DEFAULT_FAST_RATE_VALUE,
         auto_split: bool = True,
@@ -836,6 +891,7 @@ class BatchProcessor:
                         item.preview_csv_path = str(preview.get("csv_path") or "")
                         item.preview_total_segments = int(preview.get("total_segments") or 0)
                         item.preview_rows = list(preview.get("rows") or [])
+                        item.suggested_speaker_b_ranges = str(prepared.get("voice_config", {}).get("suggested_speaker_b_ranges") or "")
 
                         self._copy_outputs(item_dir, prepare_result)
                         self._copy_outputs(item_dir, {"edited_bilingual_path": item.edited_bilingual_path})
@@ -897,6 +953,74 @@ class BatchProcessor:
     def load_summary(self, run_id: str) -> Dict[str, Any]:
         return self._safe_read_json(self.get_run_dir(run_id) / "summary.json")
 
+    def apply_diarization_to_prepared_item(
+        self,
+        item: BatchItemResult,
+        *,
+        role_voice_map: Dict[str, str],
+        config: DiarizationConfig | None = None,
+    ) -> Dict[str, Any]:
+        """Run Phase 3 diarization on a prepared item and write it back to cache.
+
+        This does not call ASR/Gemini again. It only reads the prepared bilingual
+        JSON, listens to the original source video locally, assigns voices, and
+        optionally splits mixed-speaker segments.
+        """
+        if not item.bilingual_json_path:
+            raise RuntimeError("Item chưa có bilingual_json_path. Hãy Prepare/Preview trước.")
+        bilingual_path = Path(item.bilingual_json_path)
+        if not bilingual_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy bilingual JSON: {bilingual_path}")
+        source_path = Path(item.source_path)
+        if not source_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy video nguồn: {source_path}")
+
+        data = self._load_bilingual(bilingual_path)
+        rows = self._collect_segment_preview_rows(data)
+        result = diarize_and_assign_rows(
+            source_path,
+            rows,
+            role_voice_map=role_voice_map,
+            voice_value_lookup=_resolve_voice_value,
+            config=config or DiarizationConfig(),
+        )
+        if result.error:
+            raise RuntimeError(result.error)
+
+        data = replace_bilingual_segments(data, result.rows)
+        meta = data.setdefault("metadata", {}) if isinstance(data, dict) else {}
+        if isinstance(meta, dict):
+            meta["phase3_diarization"] = {
+                "engine_used": result.engine_used,
+                "segment_count_before": result.segment_count_before,
+                "segment_count_after": result.segment_count_after,
+                "split_segments": result.split_segments,
+                "speaker_ranges": result.speaker_ranges,
+                "warning": result.warning,
+            }
+        self._save_bilingual(data, bilingual_path)
+
+        preview_rows = self._collect_segment_preview_rows(data)
+        preview_path = self._write_json(self.preview_dir / f"{item.item_id}_preview.json", preview_rows)
+        item.preview_rows = preview_rows
+        item.preview_json_path = str(preview_path)
+        item.after_segments = len(preview_rows)
+        item.status = "success"
+        item.stage = "diarized"
+        item.error = None
+        item.suggested_speaker_b_ranges = result.speaker_ranges.get("Khách mời / Speaker B", "")
+        item.meta["phase3_diarization"] = {
+            "engine_used": result.engine_used,
+            "segment_count_before": result.segment_count_before,
+            "segment_count_after": result.segment_count_after,
+            "split_segments": result.split_segments,
+            "speaker_ranges": result.speaker_ranges,
+            "warning": result.warning,
+        }
+        self._upsert_item(item)
+        self.save_state()
+        return item.meta["phase3_diarization"]
+
     def render_prepared_item(
         self,
         run_id: str,
@@ -904,7 +1028,7 @@ class BatchProcessor:
         *,
         default_voice_label: str = EDGE_HOAI_MY_LABEL,
         speaker_b_voice_label: str = EDGE_NAM_MINH_LABEL,
-        speaker_mode: str = "single",
+        speaker_mode: str = "smart_confirm",
         speaker_b_ranges: str | None = None,
         default_rate: str = DEFAULT_FAST_RATE_VALUE,
         auto_split: bool = True,
@@ -1001,6 +1125,7 @@ class BatchProcessor:
                 "preview_csv_path": str(preview.get("csv_path") or ""),
                 "preview_total_segments": int(preview.get("total_segments") or 0),
                 "preview_rows": list(preview.get("rows") or []),
+                "suggested_speaker_b_ranges": str(prepared.get("voice_config", {}).get("suggested_speaker_b_ranges") or ""),
                 "segment_count_before": int(prepared.get("segment_count_before", 0)),
                 "segment_count_after": int(prepared.get("segment_count_after", 0)),
                 "auto_split_source_segments": int(prepared.get("auto_split_source_segments", 0)),

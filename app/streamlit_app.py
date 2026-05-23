@@ -21,7 +21,7 @@ if str(PROJECT_ROOT) not in sys.path:
 load_dotenv(PROJECT_ROOT / ".env", override=True)
 
 from main_pipeline import VideoLocalizationPipeline
-from src.batch.batch_processor import BatchProcessor, make_batch_run_id, safe_name
+from src.batch.batch_processor import BatchItemResult, BatchProcessor, make_batch_run_id, safe_name
 from src.tts.voice_profiles import (
     DEFAULT_VOICE_LABEL,
     DEFAULT_VOICE_VALUE,
@@ -63,6 +63,17 @@ def cache_step(file_path, data=None):
 
 from src.translation.translator import PROMPT_VERSION
 from src.subtitle.segment_text_guard import repair_tiny_tts_segments, clean_vi_text_for_output as guard_clean_vi_text_for_output
+from src.speaker.speaker_suggestion import (
+    build_range_string as build_speaker_range_string,
+    parse_range_string as parse_speaker_range_string,
+    suggest_speakers,
+    suggested_b_ranges,
+)
+from src.speaker.diarization import (
+    DiarizationConfig,
+    diarize_and_assign_rows,
+    ranges_by_role as diarization_ranges_by_role,
+)
 
 # =========================
 # Options
@@ -211,7 +222,7 @@ def _collect_batch_item_render_settings(run_id: str, item_index: int, *, default
     return {
         "default_voice_label": st.session_state.get(_batch_item_setting_key(run_id, item_index, "voice_a"), DEFAULT_VOICE_LABEL),
         "speaker_b_voice_label": st.session_state.get(_batch_item_setting_key(run_id, item_index, "voice_b"), DEFAULT_VOICE_LABEL),
-        "speaker_mode": st.session_state.get(_batch_item_setting_key(run_id, item_index, "speaker_mode"), "single"),
+        "speaker_mode": st.session_state.get(_batch_item_setting_key(run_id, item_index, "speaker_mode"), "smart_confirm"),
         "speaker_b_ranges": st.session_state.get(_batch_item_setting_key(run_id, item_index, "speaker_b_ranges"), ""),
         "default_rate": RATE_OPTIONS.get(st.session_state.get(_batch_item_setting_key(run_id, item_index, "rate"), DEFAULT_RATE_LABEL), DEFAULT_RATE_VALUE),
         "auto_split": bool(st.session_state.get(_batch_item_setting_key(run_id, item_index, "auto_split"), True)),
@@ -260,6 +271,12 @@ def _render_batch_preview_panel(summary: dict) -> None:
         if final_video:
             expander_label += " | rendered"
         with st.expander(expander_label, expanded=item_index == 0):
+            rows = _load_batch_preview_rows(item.get("preview_json_path"))
+            suggested_range = item.get("suggested_speaker_b_ranges") or suggested_b_ranges(rows or [])
+            range_key = _batch_item_setting_key(run_id, item_index, "speaker_b_ranges")
+            if suggested_range and range_key not in st.session_state:
+                st.session_state[range_key] = suggested_range
+
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Before", item.get("segment_count_before") or 0)
             c2.metric("After", item.get("segment_count_after") or 0)
@@ -276,8 +293,9 @@ def _render_batch_preview_panel(summary: dict) -> None:
                 )
                 st.selectbox(
                     "Speaker mode",
-                    ["single", "two_simple", "keep_default"],
+                    ["smart_confirm", "single", "two_simple", "keep_default"],
                     format_func=lambda x: {
+                        "smart_confirm": "Gợi ý thông minh + sửa trước render",
                         "single": "1 giọng toàn video",
                         "two_simple": "2 giọng A/B (chẵn-lẻ hoặc range B)",
                         "keep_default": "Giữ voice có sẵn trong JSON",
@@ -285,9 +303,15 @@ def _render_batch_preview_panel(summary: dict) -> None:
                     key=_batch_item_setting_key(run_id, item_index, "speaker_mode"),
                 )
                 st.text_input(
-                    "Đoạn Speaker B, ví dụ 2,4,8-10",
-                    key=_batch_item_setting_key(run_id, item_index, "speaker_b_ranges"),
+                    "Đoạn Speaker B đã xác nhận, ví dụ 2,4,8-10",
+                    help="Để trống thì mode gợi ý thông minh sẽ tự dùng suggested_speaker. Nhập range ở đây để khóa Speaker B theo ý bạn.",
+                    key=range_key,
                 )
+                if suggested_range:
+                    st.caption(f"Gợi ý Speaker B: `{suggested_range}`")
+                    if st.button("Áp dụng lại range gợi ý", key=_batch_item_setting_key(run_id, item_index, "apply_suggested_ranges")):
+                        st.session_state[range_key] = suggested_range
+                        st.rerun()
             with settings_col2:
                 st.selectbox(
                     "Voice Speaker A",
@@ -312,11 +336,104 @@ def _render_batch_preview_panel(summary: dict) -> None:
                 st.number_input("Original volume dB", -40.0, 0.0, -18.0, 1.0, key=_batch_item_setting_key(run_id, item_index, "original_volume"))
                 st.checkbox("Force render lại video này", value=False, key=_batch_item_setting_key(run_id, item_index, "force_render"))
 
-            rows = _load_batch_preview_rows(item.get("preview_json_path"))
             if rows:
-                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+                df_rows = pd.DataFrame(rows)
+                preferred_cols = [
+                    "id", "start", "end", "duration", "speaker_role", "suggested_speaker",
+                    "speaker_confidence", "speaker_reason", "voice_label", "rate", "source_text",
+                ]
+                cols = [c for c in preferred_cols if c in df_rows.columns] + [c for c in df_rows.columns if c not in preferred_cols]
+                st.dataframe(df_rows[cols], width="stretch", hide_index=True)
             else:
                 st.info("Chưa đọc được preview rows cho video này.")
+
+            settings = _collect_batch_item_render_settings(run_id, item_index, default_tts_provider=default_provider)
+            all_settings[item_index] = settings
+
+            if rows:
+                with st.expander("🧪 Phase 3 diarization cho video này", expanded=False):
+                    st.caption(
+                        "Chạy sau Prepare/Preview. Không gọi Gemini lại; chỉ nghe audio local rồi ghi speaker/voice vào cache preview."
+                    )
+                    p3_cols = st.columns([1, 1, 1])
+                    with p3_cols[0]:
+                        p3_engine_label = st.selectbox(
+                            "Engine",
+                            ["Auto: pyannote nếu có, fallback demo", "Pyannote only", "Acoustic fallback demo"],
+                            index=0,
+                            key=_batch_item_setting_key(run_id, item_index, "phase3_engine"),
+                        )
+                    with p3_cols[1]:
+                        p3_max_speakers = st.number_input(
+                            "Max speaker",
+                            1,
+                            3,
+                            2,
+                            1,
+                            key=_batch_item_setting_key(run_id, item_index, "phase3_max_speakers"),
+                        )
+                    with p3_cols[2]:
+                        p3_device = st.selectbox(
+                            "Device",
+                            ["auto", "cpu", "cuda"],
+                            index=0,
+                            key=_batch_item_setting_key(run_id, item_index, "phase3_device"),
+                        )
+                    p3_split = st.checkbox(
+                        "Tách segment nếu dính 2 người",
+                        value=True,
+                        key=_batch_item_setting_key(run_id, item_index, "phase3_split"),
+                    )
+                    p3_token = st.text_input(
+                        "HF token riêng cho video này (có thể bỏ trống)",
+                        value="",
+                        type="password",
+                        key=_batch_item_setting_key(run_id, item_index, "phase3_token"),
+                    )
+                    p3_meta = (item.get("meta") or {}).get("phase3_diarization")
+                    if p3_meta:
+                        st.success(
+                            f"Đã diarize: engine={p3_meta.get('engine_used')} | "
+                            f"segment {p3_meta.get('segment_count_before')} → {p3_meta.get('segment_count_after')} | "
+                            f"tách={p3_meta.get('split_segments')}"
+                        )
+                        if p3_meta.get("speaker_ranges"):
+                            st.caption("Range: " + str(p3_meta.get("speaker_ranges")))
+                        if p3_meta.get("warning"):
+                            st.warning(p3_meta.get("warning"))
+                    p3_engine_map = {
+                        "Auto: pyannote nếu có, fallback demo": "auto",
+                        "Pyannote only": "pyannote",
+                        "Acoustic fallback demo": "acoustic_fallback",
+                    }
+                    if st.button("🧪 Chạy Phase 3 cho video này", key=_batch_item_setting_key(run_id, item_index, "phase3_run"), use_container_width=True):
+                        try:
+                            cfg = DiarizationConfig(
+                                engine=p3_engine_map.get(p3_engine_label, "auto"),
+                                max_speakers=int(p3_max_speakers),
+                                split_mixed_segments=bool(p3_split),
+                                device=str(p3_device),
+                                hf_token=p3_token.strip() or None,
+                            )
+                            role_voice_map_batch = {
+                                "Người dẫn / Speaker A": settings.get("voice_speaker_a") or DEFAULT_VOICE_LABEL,
+                                "Khách mời / Speaker B": settings.get("voice_speaker_b") or DEFAULT_VOICE_LABEL,
+                                "Speaker C": settings.get("voice_speaker_c") or settings.get("voice_speaker_a") or DEFAULT_VOICE_LABEL,
+                            }
+                            with st.spinner(f"Đang chạy Phase 3 cho #{item_index + 1}..."):
+                                meta = processor.apply_diarization_to_prepared_item(
+                                    BatchItemResult(**item),
+                                    role_voice_map=role_voice_map_batch,
+                                    config=cfg,
+                                )
+                            st.session_state[_batch_item_setting_key(run_id, item_index, "speaker_mode")] = "keep_default"
+                            st.session_state["batch_latest_summary"] = processor.load_summary(run_id)
+                            st.success(
+                                f"Phase 3 xong: {meta.get('segment_count_before')} → {meta.get('segment_count_after')} segment."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Phase 3 lỗi: {exc}")
 
             if final_video:
                 st.success("Đã có final video.")
@@ -328,8 +445,6 @@ def _render_batch_preview_panel(summary: dict) -> None:
             if item.get("error"):
                 st.error(item.get("error"))
 
-            settings = _collect_batch_item_render_settings(run_id, item_index, default_tts_provider=default_provider)
-            all_settings[item_index] = settings
             b1, b2 = st.columns([1, 3])
             if b1.button("▶️ Render video này", key=_batch_item_setting_key(run_id, item_index, "render_btn")):
                 try:
@@ -529,6 +644,7 @@ def run_batch_process_ui() -> None:
             speaker_mode_label = st.radio(
                 "Speaker mode",
                 [
+                    "Gợi ý thông minh + xác nhận sau preview",
                     "Một người nói — ép tất cả segment dùng Speaker A",
                     "Hai người nói — rule đơn giản",
                     "Giữ mặc định một giọng",
@@ -537,6 +653,7 @@ def run_batch_process_ui() -> None:
                 key="batch_speaker_mode_label",
             )
             speaker_mode_map = {
+                "Gợi ý thông minh + xác nhận sau preview": "smart_confirm",
                 "Một người nói — ép tất cả segment dùng Speaker A": "single",
                 "Hai người nói — rule đơn giản": "two_simple",
                 "Giữ mặc định một giọng": "keep_default",
@@ -544,14 +661,14 @@ def run_batch_process_ui() -> None:
             speaker_mode = speaker_mode_map[speaker_mode_label]
 
             speaker_b_ranges = ""
-            if speaker_mode == "two_simple":
+            if speaker_mode in {"two_simple", "smart_confirm"}:
                 speaker_b_ranges = st.text_input(
                     "Segment thuộc Speaker B, áp dụng cùng rule cho mọi video",
-                    placeholder="Ví dụ: 2,4,6-8. Để trống = segment chẵn dùng Speaker B, segment lẻ dùng Speaker A.",
+                    placeholder="Ví dụ: 2,4,6-8. Với gợi ý thông minh: để trống = app tự gợi ý theo từng video.",
                     key="batch_speaker_b_ranges",
                 )
                 st.caption(
-                    "Giai đoạn 1 chưa có diarization thật. Rule này chỉ là cách bán tự động để batch có 2 giọng."
+                    "Phase 2.6 chưa phải diarization thật: app gợi ý A/B bằng rule, bạn vẫn có thể sửa range trước khi render."
                 )
 
             col_f1, col_f2, col_f3 = st.columns(3)
@@ -600,7 +717,7 @@ def run_batch_process_ui() -> None:
             # Batch Preview/Edit + Resume/Retry ở dưới cho từng video.
             batch_default_voice_label = default_a
             batch_speaker_b_voice_label = default_b
-            speaker_mode = "single"
+            speaker_mode = "smart_confirm"
             speaker_b_ranges = ""
             batch_rate_label = "Nhanh hơn (+15%)" if "Nhanh hơn (+15%)" in RATE_OPTIONS else next(iter(RATE_OPTIONS.keys()))
             batch_max_segment_duration = 15.0
@@ -1031,7 +1148,10 @@ def clean_vi_text_for_output(text: str) -> str:
 
 def build_editor_dataframe(bilingual_data: Dict[str, Any]) -> pd.DataFrame:
     rows = []
-    for idx, item in enumerate(bilingual_data.get("segments", []), start=1):
+    source_segments = list(bilingual_data.get("segments", []))
+    speaker_suggestions = suggest_speakers(source_segments, content_domain=str(bilingual_data.get("content_domain") or ""))
+    for idx, item in enumerate(source_segments, start=1):
+        suggestion = speaker_suggestions[idx - 1] if idx - 1 < len(speaker_suggestions) else {}
         start = _safe_float(item.get("start"), 0.0)
         end = _safe_float(item.get("end"), start + 0.1)
         duration = max(end - start, 0.1)
@@ -1063,6 +1183,10 @@ def build_editor_dataframe(bilingual_data: Dict[str, Any]) -> pd.DataFrame:
         if speaker_role not in SPEAKER_ROLE_OPTIONS:
             speaker_role = "Tùy chỉnh"
 
+        suggested_speaker = str(suggestion.get("suggested_speaker") or "")
+        speaker_confidence = suggestion.get("speaker_confidence", "")
+        speaker_reason = str(suggestion.get("speaker_reason") or "")
+
         rows.append(
             {
                 "segment_id": int(item.get("id") or item.get("segment_id") or idx),
@@ -1072,6 +1196,10 @@ def build_editor_dataframe(bilingual_data: Dict[str, Any]) -> pd.DataFrame:
                 "tts_risk": risk,
                 "chars_per_sec": round(cps, 1),
                 "speaker_role": speaker_role,
+                "suggested_speaker": suggested_speaker,
+                "speaker_confidence": speaker_confidence,
+                "speaker_reason": speaker_reason,
+                "speaker_locked": bool(item.get("speaker_locked", False)),
                 "voice_label": voice_label,
                 "voice": get_voice_value(voice_label),
                 "voice_manual": bool(item.get("voice_manual", False)),
@@ -1109,11 +1237,16 @@ def normalize_editor_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         ("raw_vi_text", ""),
         ("vi_text", ""),
         ("speaker_role", "Mặc định"),
+        ("suggested_speaker", ""),
+        ("speaker_confidence", ""),
+        ("speaker_reason", ""),
         ("voice_label", DEFAULT_VOICE_LABEL),
         ("rate_label", DEFAULT_RATE_LABEL),
     ]:
         if col not in output.columns:
             output[col] = default
+    if "speaker_locked" not in output.columns:
+        output["speaker_locked"] = False
     if "voice_manual" not in output.columns:
         output["voice_manual"] = False
     if "rate_manual" not in output.columns:
@@ -1135,6 +1268,7 @@ def normalize_editor_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     output["rate"] = output["rate_label"].apply(get_rate_value)
     output["voice_manual"] = output["voice_manual"].astype(bool)
     output["rate_manual"] = output["rate_manual"].astype(bool)
+    output["speaker_locked"] = output["speaker_locked"].astype(bool)
     output = refresh_risk_columns(output)
     return output
 
@@ -1491,6 +1625,42 @@ def build_role_voice_map(role_a_voice: str, role_b_voice: str, role_c_voice: str
     }
 
 
+def apply_speaker_ranges_to_editor_df(
+    df: pd.DataFrame,
+    *,
+    speaker_b_ranges: str = "",
+    role_a_voice_label: str,
+    role_b_voice_label: str,
+    use_suggestions_when_empty: bool = True,
+) -> pd.DataFrame:
+    """Apply Phase 2.6 speaker decisions to the editable single-video table."""
+    output = normalize_editor_dataframe(df)
+    b_ids = parse_speaker_range_string(speaker_b_ranges)
+    has_explicit_ranges = bool(b_ids)
+    role_a_voice_label = canonical_voice_label(role_a_voice_label)
+    role_b_voice_label = canonical_voice_label(role_b_voice_label)
+
+    for idx, row in output.iterrows():
+        sid = int(row.get("segment_id") or idx + 1)
+        suggested = str(row.get("suggested_speaker") or "")
+        if has_explicit_ranges:
+            role = "Khách mời / Speaker B" if sid in b_ids else "Người dẫn / Speaker A"
+            locked = True
+        elif use_suggestions_when_empty:
+            role = "Khách mời / Speaker B" if ("Speaker B" in suggested or "Khách" in suggested) else "Người dẫn / Speaker A"
+            locked = False
+        else:
+            role = "Người dẫn / Speaker A"
+            locked = False
+        voice_label = role_b_voice_label if role == "Khách mời / Speaker B" else role_a_voice_label
+        output.at[idx, "speaker_role"] = role
+        output.at[idx, "speaker_locked"] = locked
+        output.at[idx, "voice_label"] = voice_label
+        output.at[idx, "voice"] = get_voice_value(voice_label)
+        output.at[idx, "voice_manual"] = True
+    return refresh_risk_columns(output)
+
+
 def build_render_dataframe(
     df: pd.DataFrame,
     default_voice_label: str,
@@ -1560,6 +1730,10 @@ def save_edited_bilingual(bilingual_path: str | Path, edited_df: pd.DataFrame) -
                 "raw_vi_text": raw_vi_text,
                 "vi_text": vi_text,
                 "speaker_role": str(row.get("speaker_role", "Mặc định")),
+                "suggested_speaker": str(row.get("suggested_speaker", "")),
+                "speaker_confidence": row.get("speaker_confidence", ""),
+                "speaker_reason": str(row.get("speaker_reason", "")),
+                "speaker_locked": bool(row.get("speaker_locked", False)),
                 "voice": get_voice_value(voice_label),
                 "voice_label": voice_label,
                 "voice_manual": bool(row.get("voice_manual", False)),
@@ -2118,8 +2292,8 @@ with single_tab:
                 width="stretch",
                 height=560,
                 hide_index=True,
-                disabled=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "source_text", "raw_vi_text", "voice", "rate"],
-                column_order=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "speaker_role", "voice_label", "rate_label", "source_text", "raw_vi_text", "vi_text"],
+                disabled=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "source_text", "raw_vi_text", "voice", "rate", "suggested_speaker", "speaker_confidence", "speaker_reason"],
+                column_order=["segment_id", "start", "end", "duration", "tts_risk", "chars_per_sec", "speaker_role", "suggested_speaker", "speaker_confidence", "speaker_locked", "voice_label", "rate_label", "source_text", "raw_vi_text", "vi_text"],
                 column_config={
                     "segment_id": st.column_config.NumberColumn("ID", width="small"),
                     "start": st.column_config.NumberColumn("Start", width="small"),
@@ -2128,6 +2302,10 @@ with single_tab:
                     "tts_risk": st.column_config.TextColumn("TTS risk", width="small"),
                     "chars_per_sec": st.column_config.NumberColumn("Chars/s", width="small"),
                     "speaker_role": st.column_config.SelectboxColumn("Speaker", options=SPEAKER_ROLE_OPTIONS, required=True, width="medium"),
+                    "suggested_speaker": st.column_config.TextColumn("Gợi ý", width="medium"),
+                    "speaker_confidence": st.column_config.NumberColumn("Tin cậy", width="small"),
+                    "speaker_reason": st.column_config.TextColumn("Lý do gợi ý", width="large"),
+                    "speaker_locked": st.column_config.CheckboxColumn("Đã khóa", width="small"),
                     "voice_label": st.column_config.SelectboxColumn("Voice", options=list(VOICE_OPTIONS.keys()), required=True, width="medium"),
                     "rate_label": st.column_config.SelectboxColumn("Rate", options=list(RATE_OPTIONS.keys()), required=True, width="medium"),
                     "source_text": st.column_config.TextColumn("Source text", width="large"),
@@ -2148,6 +2326,7 @@ with single_tab:
                         new_rate_label = canonical_rate_label(row.get("rate_label"))
                         st.session_state["editor_df"].loc[mask, "vi_text"] = str(row.get("vi_text", "")).strip()
                         st.session_state["editor_df"].loc[mask, "speaker_role"] = str(row.get("speaker_role", "Mặc định"))
+                        st.session_state["editor_df"].loc[mask, "speaker_locked"] = bool(row.get("speaker_locked", False))
                         st.session_state["editor_df"].loc[mask, "voice_label"] = new_voice
                         st.session_state["editor_df"].loc[mask, "voice"] = get_voice_value(new_voice)
                         st.session_state["editor_df"].loc[mask, "rate_label"] = new_rate_label
@@ -2165,6 +2344,165 @@ with single_tab:
                 st.selectbox("Voice cho Speaker B / Khách mời", options=list(VOICE_OPTIONS.keys()), index=1, key="role_b_voice"),
                 st.selectbox("Voice cho Speaker C", options=list(VOICE_OPTIONS.keys()), index=0, key="role_c_voice"),
             )
+
+            with st.expander("🧠 Phase 2.6 — Gợi ý speaker + xác nhận trước render", expanded=True):
+                current_df = normalize_editor_dataframe(st.session_state["editor_df"])
+                suggested_b_ids = []
+                for _, r in current_df.iterrows():
+                    suggested_role = str(r.get("suggested_speaker") or "")
+                    if "Speaker B" in suggested_role or "Khách" in suggested_role:
+                        suggested_b_ids.append(int(r.get("segment_id")))
+                suggested_range_text = build_speaker_range_string(suggested_b_ids)
+                c_s1, c_s2 = st.columns([0.62, 0.38])
+                with c_s1:
+                    speaker_b_range_input = st.text_input(
+                        "Range Speaker B để xác nhận/sửa",
+                        value=st.session_state.get("single_speaker_b_ranges", suggested_range_text),
+                        placeholder="Ví dụ: 20-38 hoặc 2,4,8-10. Để trống = dùng cột gợi ý.",
+                        key="single_speaker_b_ranges",
+                    )
+                    st.caption(
+                        f"Gợi ý hiện tại: `{suggested_range_text or 'không có Speaker B rõ ràng'}`. "
+                        "Bạn có thể sửa range rồi bấm áp dụng trước khi render."
+                    )
+                with c_s2:
+                    st.metric("Gợi ý Speaker B", len(suggested_b_ids))
+                    st.metric("Tổng segment", len(current_df))
+
+                c_apply1, c_apply2, c_apply3 = st.columns(3)
+                if c_apply1.button("Áp dụng gợi ý", width="stretch"):
+                    st.session_state["editor_df"] = apply_speaker_ranges_to_editor_df(
+                        current_df,
+                        speaker_b_ranges="",
+                        role_a_voice_label=role_voice_map_ui["Người dẫn / Speaker A"],
+                        role_b_voice_label=role_voice_map_ui["Khách mời / Speaker B"],
+                        use_suggestions_when_empty=True,
+                    )
+                    st.success("Đã áp dụng speaker theo cột gợi ý.")
+                    st.rerun()
+                if c_apply2.button("Áp dụng range đã sửa", width="stretch"):
+                    try:
+                        st.session_state["editor_df"] = apply_speaker_ranges_to_editor_df(
+                            current_df,
+                            speaker_b_ranges=speaker_b_range_input,
+                            role_a_voice_label=role_voice_map_ui["Người dẫn / Speaker A"],
+                            role_b_voice_label=role_voice_map_ui["Khách mời / Speaker B"],
+                            use_suggestions_when_empty=True,
+                        )
+                        st.success("Đã khóa speaker theo range bạn nhập.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error("Range không hợp lệ. Ví dụ đúng: 20-38 hoặc 2,4,8-10")
+                        st.exception(e)
+                if c_apply3.button("Reset 1 giọng A", width="stretch"):
+                    st.session_state["editor_df"] = apply_speaker_ranges_to_editor_df(
+                        current_df,
+                        speaker_b_ranges="",
+                        role_a_voice_label=role_voice_map_ui["Người dẫn / Speaker A"],
+                        role_b_voice_label=role_voice_map_ui["Khách mời / Speaker B"],
+                        use_suggestions_when_empty=False,
+                    )
+                    st.success("Đã đưa toàn bộ segment về Speaker A.")
+                    st.rerun()
+
+            with st.expander("🧪 Phase 3 — Diarization thật/local experiment", expanded=False):
+                st.caption(
+                    "Phase 2.6 chỉ là rule theo text nên sai là bình thường. Phase 3 thử nghe audio để gán speaker. "
+                    "Nếu pyannote chưa sẵn sàng, app sẽ fallback sang acoustic demo để vẫn test được local."
+                )
+                phase3_cols = st.columns([1, 1, 1])
+                with phase3_cols[0]:
+                    phase3_engine_label = st.selectbox(
+                        "Engine",
+                        options=["Auto: pyannote nếu có, fallback demo", "Pyannote only", "Acoustic fallback demo"],
+                        index=0,
+                        key="phase3_engine_label",
+                    )
+                with phase3_cols[1]:
+                    phase3_max_speakers = st.number_input(
+                        "Số speaker tối đa",
+                        min_value=1,
+                        max_value=3,
+                        value=2,
+                        step=1,
+                        key="phase3_max_speakers",
+                    )
+                with phase3_cols[2]:
+                    phase3_device = st.selectbox(
+                        "Thiết bị",
+                        options=["auto", "cpu", "cuda"],
+                        index=0,
+                        key="phase3_device",
+                    )
+                phase3_split_mixed = st.checkbox(
+                    "Tự tách nếu 1 segment dính 2 người nói",
+                    value=True,
+                    key="phase3_split_mixed",
+                )
+                phase3_token = st.text_input(
+                    "HF token (không bắt buộc nếu đã đặt HF_TOKEN trong .env)",
+                    value="",
+                    type="password",
+                    key="phase3_hf_token",
+                )
+                engine_map = {
+                    "Auto: pyannote nếu có, fallback demo": "auto",
+                    "Pyannote only": "pyannote",
+                    "Acoustic fallback demo": "acoustic_fallback",
+                }
+                last_phase3 = st.session_state.get("last_phase3_summary")
+                if last_phase3:
+                    if last_phase3.get("error"):
+                        st.error(last_phase3.get("error"))
+                    else:
+                        st.success(
+                            f"Phase 3 đã áp dụng: engine={last_phase3.get('engine_used')} | "
+                            f"segment {last_phase3.get('before')} → {last_phase3.get('after')} | "
+                            f"tách mixed={last_phase3.get('split_segments')}"
+                        )
+                        if last_phase3.get("ranges"):
+                            st.caption("Range sau diarization: " + str(last_phase3.get("ranges")))
+                        if last_phase3.get("warning"):
+                            st.warning(last_phase3.get("warning"))
+                if st.button("🧪 Chạy Phase 3 diarization và áp vào bảng", key="run_phase3_single", use_container_width=True):
+                    editor_rows = normalize_editor_dataframe(st.session_state.get("editor_df", pd.DataFrame())).to_dict("records")
+                    if not editor_rows:
+                        st.warning("Chưa có segment để diarization. Hãy Prepare/Preview trước.")
+                    elif not input_path.exists():
+                        st.error("Không tìm thấy video nguồn để chạy diarization.")
+                    else:
+                        cfg = DiarizationConfig(
+                            engine=engine_map.get(phase3_engine_label, "auto"),
+                            max_speakers=int(phase3_max_speakers),
+                            split_mixed_segments=bool(phase3_split_mixed),
+                            device=str(phase3_device),
+                            hf_token=phase3_token.strip() or None,
+                        )
+                        with st.spinner("Đang chạy diarization local... lần đầu có thể hơi lâu vì trích audio/cache model."):
+                            result = diarize_and_assign_rows(
+                                input_path,
+                                editor_rows,
+                                role_voice_map=role_voice_map_ui,
+                                voice_value_lookup=get_voice_value,
+                                config=cfg,
+                            )
+                        if result.error:
+                            st.session_state["last_phase3_summary"] = {"error": result.error}
+                            st.error(result.error)
+                        else:
+                            st.session_state["editor_df"] = refresh_risk_columns(
+                                normalize_editor_dataframe(pd.DataFrame(result.rows))
+                            )
+                            st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+                            st.session_state["last_phase3_summary"] = {
+                                "engine_used": result.engine_used,
+                                "before": result.segment_count_before,
+                                "after": result.segment_count_after,
+                                "split_segments": result.split_segments,
+                                "ranges": result.speaker_ranges,
+                                "warning": result.warning,
+                            }
+                            st.rerun()
 
             with st.expander("🎭 Gán speaker role / voice hàng loạt", expanded=True):
                 col_role, col_voice = st.columns(2)
