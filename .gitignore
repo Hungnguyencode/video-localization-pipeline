@@ -24,6 +24,9 @@ data/tts_segments/*
 !data/subtitles/.gitkeep
 !data/tts_segments/.gitkeep
 !data/output/.gitkeep
+data/cache/*.json
+data/diarization_cache/*
+!data/diarization_cache/.gitkeep
 
 *.mp4
 *.wav
