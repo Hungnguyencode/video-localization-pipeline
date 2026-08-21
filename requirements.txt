@@ -12,7 +12,7 @@ faster-whisper
 edge-tts
 srt
 
-transformers=4.57.6
+transformers==4.57.6
 sentencepiece
 sacremoses
 
